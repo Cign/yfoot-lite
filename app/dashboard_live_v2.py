@@ -4,18 +4,22 @@ app/dashboard_live_v2.py
 YFoot Lite // Live Agent v2 — Interactive Streamlit Showcase Dashboard.
 
 Built with modern Streamlit 1.68+ patterns:
-  - Top-level `st.segmented_control` navigation (lazy view execution: only the active view runs)
-  - Centralized `st.session_state` & callback-driven state machine for the Match Predictor
-  - Dirty/unsynced detection, disabled button guards, idempotent ledger logging, and `st.status` MCP traces
-  - `@st.cache_data` on warehouse/ESPN/graph reads for instant navigation
-  - Zero deprecated `use_container_width`; uses `width="stretch"`, `st.badge`, `st.pills`,
-    `st.metric(..., border=True)`, `st.column_config.ProgressColumn`, and Material Symbols icons.
+  - Top-level `st.segmented_control` navigation (lazy view execution)
+  - Centralized `st.session_state` & callback-driven Match Predictor
+  - Live PL Pulse: dynamic Attack-vs-Defense tactical quadrant, filterable live table,
+    upcoming matchday launcher & filterable injury/news stream (Google News RSS + ESPN)
+  - Interactive Temporal Graph Explorer: lookback window (90d–730d), layout switcher
+    (Ranked circle / Kamada-Kawai / Spring), matchup focus, edge weight filter,
+    PageRank-vs-Elo overperformance scatter & mainstream explanations
+  - AI Agent Studio, Head-to-Head Arena Leaderboard, Cohort Insights (12/50/100),
+    What-If Lab (`@st.fragment`) & Temporal CV Proof / Eval Ledger
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import sys
@@ -24,6 +28,7 @@ from typing import Any
 
 import duckdb
 import networkx as nx
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -65,11 +70,12 @@ MODEL_SHORT = {
 
 NAV_VIEWS = [
     "Match predictor",
+    "Live PL pulse",
+    "Temporal graph",
     "AI Agent studio",
     "Arena leaderboard",
     "Cohort insights",
     "What-if lab",
-    "Temporal graph",
     "CV & ledger",
 ]
 
@@ -106,6 +112,16 @@ def _get_live_fixtures_cached() -> dict[str, Any]:
     return _call_mcp("yfoot_live_fixtures")
 
 
+@st.cache_data(ttl=180, show_spinner=False)
+def _get_live_standings_cached() -> dict[str, Any]:
+    return _call_mcp("yfoot_live_standings")
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def _get_live_news_cached(limit: int = 14) -> dict[str, Any]:
+    return _call_mcp("yfoot_live_news", {"limit": limit})
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def _get_leaderboard_cached() -> dict[str, Any]:
     return _call_mcp("yfoot_leaderboard")
@@ -117,7 +133,8 @@ def _get_eval_summary_cached(limit: int = 100) -> dict[str, Any]:
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _load_graph_snapshot(db_path_str: str) -> dict[str, Any]:
+def _load_graph_snapshot(db_path_str: str, window_days: int = 365) -> dict[str, Any]:
+    """Build a rich, leak-free directed match graph snapshot for any lookback window."""
     con = duckdb.connect(db_path_str, read_only=True)
     try:
         df = con.execute("SELECT * FROM mart_match_features ORDER BY date_dt ASC").df()
@@ -126,26 +143,84 @@ def _load_graph_snapshot(db_path_str: str) -> dict[str, Any]:
 
     df["date_dt"] = pd.to_datetime(df["date_dt"])
     latest_dt = df["date_dt"].max() + pd.Timedelta(days=1)
-    G = build_match_graph(df, latest_dt, window_days=365)
+    start_dt = latest_dt - pd.Timedelta(days=window_days)
+    G = build_match_graph(df, latest_dt, window_days=window_days)
+
     pr = nx.pagerank(G, weight="weight", alpha=0.85) if G.number_of_edges() else {}
     out_str = dict(G.out_degree(weight="weight")) if G.number_of_edges() else {}
-    pos = nx.spring_layout(G, seed=42, k=1.15) if G.number_of_nodes() else {}
+    in_str = dict(G.in_degree(weight="weight")) if G.number_of_edges() else {}
+    try:
+        btw = nx.betweenness_centrality(G, weight="weight", normalized=True) if G.number_of_edges() else {}
+    except Exception:
+        btw = {}
 
-    id_to_name = dict(zip(df["home_team_id"], df["home_name"]))
-    id_to_name.update(dict(zip(df["away_team_id"], df["away_name"])))
+    # Latest Elo & name lookup per team_id
+    id_to_name: dict[Any, str] = {}
+    id_to_elo: dict[Any, float] = {}
+    for _, row in df.iterrows():
+        id_to_name[row["home_team_id"]] = str(row["home_name"])
+        id_to_name[row["away_team_id"]] = str(row["away_name"])
+        if pd.notna(row.get("home_elo")):
+            id_to_elo[row["home_team_id"]] = float(row["home_elo"])
+        if pd.notna(row.get("away_elo")):
+            id_to_elo[row["away_team_id"]] = float(row["away_elo"])
 
-    edges = [(pos[u][0], pos[u][1], pos[v][0], pos[v][1]) for u, v in G.edges()]
-    nodes = [
+    # Precompute 3 clean layouts
+    ordered_nodes = sorted(G.nodes(), key=lambda n: pr.get(n, 0.0), reverse=True)
+    n_cnt = max(len(ordered_nodes), 1)
+    circle_pos = {
+        node: (
+            math.sin(2.0 * math.pi * idx / n_cnt),
+            math.cos(2.0 * math.pi * idx / n_cnt),
+        )
+        for idx, node in enumerate(ordered_nodes)
+    }
+    try:
+        kk_pos = nx.kamada_kawai_layout(G.to_undirected()) if len(G) > 1 else circle_pos
+    except Exception:
+        kk_pos = circle_pos
+    spring_pos = nx.spring_layout(G, seed=42, k=1.2) if len(G) > 1 else circle_pos
+
+    edges = [
         {
-            "name": id_to_name.get(n, str(n)),
-            "x": float(pos[n][0]),
-            "y": float(pos[n][1]),
-            "pagerank": round(float(pr.get(n, 0.0)), 5),
-            "out_strength": round(float(out_str.get(n, 0.0)), 2),
+            "u": id_to_name.get(u, str(u)),
+            "v": id_to_name.get(v, str(v)),
+            "u_id": u,
+            "v_id": v,
+            "weight": round(float(d.get("weight", 0.0)), 3),
         }
-        for n in G.nodes()
+        for u, v, d in G.edges(data=True)
     ]
-    return {"edges": edges, "nodes": nodes}
+
+    nodes = []
+    for rank_idx, n in enumerate(ordered_nodes, start=1):
+        out_v = float(out_str.get(n, 0.0))
+        in_v = float(in_str.get(n, 0.0))
+        nodes.append(
+            {
+                "id": n,
+                "name": id_to_name.get(n, str(n)),
+                "pr_rank": rank_idx,
+                "pagerank": round(float(pr.get(n, 0.0)), 5),
+                "out_strength": round(out_v, 2),
+                "in_strength": round(in_v, 2),
+                "net_strength": round(out_v - in_v, 2),
+                "betweenness": round(float(btw.get(n, 0.0)), 4),
+                "elo": round(float(id_to_elo.get(n, 1650.0)), 1),
+                "pos_circle": circle_pos[n],
+                "pos_kk": (float(kk_pos[n][0]), float(kk_pos[n][1])),
+                "pos_spring": (float(spring_pos[n][0]), float(spring_pos[n][1])),
+            }
+        )
+
+    matches_in_window = int(((df["date_dt"] >= start_dt) & (df["date_dt"] < latest_dt)).sum())
+    return {
+        "window_days": window_days,
+        "date_range": f"{start_dt.strftime('%Y-%m-%d')} → {(latest_dt - pd.Timedelta(days=1)).strftime('%Y-%m-%d')}",
+        "matches_in_window": matches_in_window,
+        "edges": edges,
+        "nodes": nodes,
+    }
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -226,75 +301,309 @@ def _multi_model_comparison_chart(
     return fig
 
 
-def _build_graph_figure(
-    snapshot: dict[str, Any], home_team: str, away_team: str
-) -> tuple[go.Figure, pd.DataFrame]:
-    edge_x: list[float | None] = []
-    edge_y: list[float | None] = []
-    for x0, y0, x1, y1 in snapshot["edges"]:
-        edge_x.extend([x0, x1, None])
-        edge_y.extend([y0, y1, None])
+def _build_interactive_graph_figure(
+    snapshot: dict[str, Any],
+    home_team: str,
+    away_team: str,
+    layout_mode: str,
+    focus_mode: str,
+    size_metric: str,
+    min_weight: float,
+) -> tuple[go.Figure, pd.DataFrame, dict[str, Any]]:
+    """Build an interactive, filtered directed graph figure + ranking table + matchup stats."""
+    pos_key = {
+        "Ranked circle": "pos_circle",
+        "Kamada-Kawai": "pos_kk",
+        "Spring": "pos_spring",
+    }.get(layout_mode, "pos_circle")
 
-    nodes = snapshot["nodes"]
-    node_colors = [
-        "#18181B" if n["name"] == home_team else ("#C8161D" if n["name"] == away_team else "#71717A")
-        for n in nodes
-    ]
-    node_sizes = [16 + n["pagerank"] * 440 for n in nodes]
+    all_nodes = snapshot["nodes"]
+    all_edges = snapshot["edges"]
+
+    # Filter nodes by focus mode
+    if focus_mode == "Top 10 by PageRank":
+        keep_names = {n["name"] for n in all_nodes[:10]} | {home_team, away_team}
+    elif focus_mode == "Matchup & direct links":
+        neighbors = {home_team, away_team}
+        for e in all_edges:
+            if e["weight"] >= min_weight and (e["u"] in (home_team, away_team) or e["v"] in (home_team, away_team)):
+                neighbors.add(e["u"])
+                neighbors.add(e["v"])
+        keep_names = neighbors
+    else:
+        keep_names = {n["name"] for n in all_nodes}
+
+    nodes = [n for n in all_nodes if n["name"] in keep_names]
+    pos_by_name = {n["name"]: n[pos_key] for n in nodes}
+
+    # Partition edges into background vs highlighted (touching Home or Away)
+    bg_x: list[float | None] = []
+    bg_y: list[float | None] = []
+    home_x: list[float | None] = []
+    home_y: list[float | None] = []
+    away_x: list[float | None] = []
+    away_y: list[float | None] = []
+
+    kept_edges = 0
+    direct_h_to_a = 0.0
+    direct_a_to_h = 0.0
+    for e in all_edges:
+        u, v, w = e["u"], e["v"], e["weight"]
+        if u == home_team and v == away_team:
+            direct_h_to_a += w
+        elif u == away_team and v == home_team:
+            direct_a_to_h += w
+
+        if w < min_weight or u not in pos_by_name or v not in pos_by_name:
+            continue
+        kept_edges += 1
+        x0, y0 = pos_by_name[u]
+        x1, y1 = pos_by_name[v]
+        if u == home_team:
+            home_x.extend([x0, x1, None])
+            home_y.extend([y0, y1, None])
+        elif u == away_team:
+            away_x.extend([x0, x1, None])
+            away_y.extend([y0, y1, None])
+        else:
+            bg_x.extend([x0, x1, None])
+            bg_y.extend([y0, y1, None])
+
+    # Node sizing & colors
+    metric_col = {
+        "PageRank": "pagerank",
+        "Out-strength": "out_strength",
+        "Net dominance": "net_strength",
+    }.get(size_metric, "pagerank")
+    raw_vals = np.array([float(n[metric_col]) for n in nodes], dtype=float)
+    if len(raw_vals) and raw_vals.max() > raw_vals.min():
+        norm_vals = (raw_vals - raw_vals.min()) / (raw_vals.max() - raw_vals.min())
+    else:
+        norm_vals = np.full(len(nodes), 0.5)
+    node_sizes = [18.0 + float(nv) * 32.0 for nv in norm_vals]
+
+    node_colors = []
+    for n in nodes:
+        if n["name"] == home_team:
+            node_colors.append("#18181B")
+        elif n["name"] == away_team:
+            node_colors.append("#C8161D")
+        elif n["pr_rank"] <= 4:
+            node_colors.append("#2563EB")
+        else:
+            node_colors.append("#78716C")
+
     node_hover = [
-        f"{n['name']}<br>PageRank: {n['pagerank']:.4f}<br>Out-strength: {n['out_strength']:.1f}"
+        (
+            f"<b>#{n['pr_rank']} {n['name']}</b><br>"
+            f"PageRank: {n['pagerank']:.5f}<br>"
+            f"Latest Elo: {n['elo']:.1f}<br>"
+            f"Out-strength (wins): {n['out_strength']:.1f}<br>"
+            f"In-strength (losses): {n['in_strength']:.1f}<br>"
+            f"Net dominance: {n['net_strength']:+.1f}"
+        )
         for n in nodes
     ]
 
-    fig = go.Figure(
-        data=[
-            go.Scatter(
-                x=edge_x,
-                y=edge_y,
-                mode="lines",
-                line=dict(width=0.7, color="rgba(120,120,120,0.32)"),
-                hoverinfo="none",
+    traces = [
+        go.Scatter(
+            x=bg_x,
+            y=bg_y,
+            mode="lines",
+            name="Other rivalries",
+            line=dict(width=0.75, color="rgba(120,113,108,0.22)"),
+            hoverinfo="none",
+        ),
+        go.Scatter(
+            x=home_x,
+            y=home_y,
+            mode="lines",
+            name=f"{home_team} dominance links",
+            line=dict(width=2.1, color="rgba(24,24,27,0.72)"),
+            hoverinfo="none",
+        ),
+        go.Scatter(
+            x=away_x,
+            y=away_y,
+            mode="lines",
+            name=f"{away_team} dominance links",
+            line=dict(width=2.1, color="rgba(200,22,29,0.72)"),
+            hoverinfo="none",
+        ),
+        go.Scatter(
+            x=[n[pos_key][0] for n in nodes],
+            y=[n[pos_key][1] for n in nodes],
+            mode="markers+text",
+            name="Clubs",
+            text=[f"#{n['pr_rank']} {n['name']}" for n in nodes],
+            textposition="top center",
+            textfont=dict(size=10.5),
+            hovertext=node_hover,
+            hoverinfo="text",
+            marker=dict(
+                size=node_sizes,
+                color=node_colors,
+                line=dict(width=1.8, color="#FFFFFF"),
             ),
-            go.Scatter(
-                x=[n["x"] for n in nodes],
-                y=[n["y"] for n in nodes],
-                mode="markers+text",
-                text=[n["name"] for n in nodes],
-                textposition="top center",
-                textfont=dict(size=11),
-                hovertext=node_hover,
-                hoverinfo="text",
-                marker=dict(
-                    size=node_sizes,
-                    color=node_colors,
-                    line=dict(width=1.5, color="#FFFFFF"),
-                ),
-            ),
-        ]
-    )
+        ),
+    ]
+
+    fig = go.Figure(data=traces)
     fig.update_layout(
-        title=f"Rolling 365-day directed match graph — Black: {home_team} · Red: {away_team}",
-        showlegend=False,
-        height=540,
-        xaxis=dict(visible=False),
-        yaxis=dict(visible=False),
-        margin=dict(l=10, r=10, t=44, b=10),
+        title=(
+            f"Directed match dominance graph ({snapshot['window_days']}d · {layout_mode}) — "
+            f"Black: {home_team} · Red: {away_team} · Blue: Top-4"
+        ),
+        showlegend=True,
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
+        height=560,
+        xaxis=dict(visible=False, range=[-1.3, 1.3] if layout_mode == "Ranked circle" else None),
+        yaxis=dict(visible=False, range=[-1.25, 1.32] if layout_mode == "Ranked circle" else None),
+        margin=dict(l=10, r=10, t=58, b=10),
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
     )
 
-    ranking_df = (
-        pd.DataFrame(
-            [
-                {"Team": n["name"], "PageRank": n["pagerank"], "Out-strength": n["out_strength"]}
-                for n in nodes
-            ]
-        )
-        .sort_values("PageRank", ascending=False)
-        .reset_index(drop=True)
+    ranking_df = pd.DataFrame(
+        [
+            {
+                "Rank": n["pr_rank"],
+                "Club": n["name"],
+                "PageRank": n["pagerank"],
+                "Elo": n["elo"],
+                "Out-str": n["out_strength"],
+                "Net dom": n["net_strength"],
+            }
+            for n in nodes
+        ]
     )
-    ranking_df.index = ranking_df.index + 1
-    return fig, ranking_df
+
+    summary = {
+        "nodes_shown": len(nodes),
+        "edges_shown": kept_edges,
+        "direct_h_to_a": round(direct_h_to_a, 2),
+        "direct_a_to_h": round(direct_a_to_h, 2),
+    }
+    return fig, ranking_df, summary
+
+
+def _pagerank_vs_elo_chart(
+    snapshot: dict[str, Any], home_team: str, away_team: str
+) -> go.Figure:
+    """Scatter plot contrasting NetworkX PageRank against Elo to reveal giant-killers."""
+    df_n = pd.DataFrame(snapshot["nodes"])
+    colors = [
+        "#18181B" if r == home_team else ("#C8161D" if r == away_team else "#57534E")
+        for r in df_n["name"]
+    ]
+    sizes = [18 if r in (home_team, away_team) else 11 for r in df_n["name"]]
+
+    fig = go.Figure()
+    # Linear fit reference line
+    if len(df_n) >= 3:
+        x_vals = df_n["elo"].to_numpy(dtype=float)
+        y_vals = df_n["pagerank"].to_numpy(dtype=float)
+        slope, intercept = np.polyfit(x_vals, y_vals, 1)
+        xs = np.linspace(x_vals.min() - 15, x_vals.max() + 15, 40)
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=slope * xs + intercept,
+                mode="lines",
+                name="Expected PageRank for Elo",
+                line=dict(dash="dash", color="#A8A29E", width=1.6),
+                hoverinfo="none",
+            )
+        )
+
+    fig.add_trace(
+        go.Scatter(
+            x=df_n["elo"],
+            y=df_n["pagerank"],
+            mode="markers+text",
+            text=df_n["name"],
+            textposition="top center",
+            textfont=dict(size=10),
+            name="Premier League clubs",
+            hovertemplate=(
+                "<b>%{text}</b><br>"
+                "Elo: %{x:.1f}<br>"
+                "PageRank: %{y:.5f}<extra></extra>"
+            ),
+            marker=dict(size=sizes, color=colors, line=dict(width=1.4, color="#FFFFFF")),
+        )
+    )
+    fig.update_layout(
+        title="Network efficiency: PageRank vs Elo (above dashed line = outperforms Elo against strong rivals)",
+        xaxis_title="Latest Elo rating",
+        yaxis_title="NetworkX PageRank (weighted)",
+        height=400,
+        margin=dict(l=20, r=20, t=44, b=20),
+        showlegend=True,
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
+def _live_attack_defense_quadrant(
+    standings_df: pd.DataFrame, home_team: str, away_team: str
+) -> go.Figure:
+    """Dynamic Attack (GF) vs Defense (GA inverted) tactical quadrant from live ESPN PL standings."""
+    avg_gf = float(standings_df["gf"].mean())
+    avg_ga = float(standings_df["ga"].mean())
+
+    def _zone_color(row: pd.Series) -> str:
+        t = str(row["team"]).lower()
+        if home_team.lower().split()[0] in t:
+            return "#18181B"
+        if away_team.lower().split()[0] in t:
+            return "#C8161D"
+        rk = int(row["rank"])
+        if rk <= 4:
+            return "#16A34A"
+        if rk >= 18:
+            return "#DC2626"
+        return "#64748B"
+
+    colors = [_zone_color(r) for _, r in standings_df.iterrows()]
+    sizes = [12 + float(r["points"]) * 0.65 for _, r in standings_df.iterrows()]
+
+    fig = go.Figure()
+    fig.add_vline(x=avg_ga, line_dash="dot", line_color="#A8A29E", annotation_text=f"Avg GA ({avg_ga:.1f})")
+    fig.add_hline(y=avg_gf, line_dash="dot", line_color="#A8A29E", annotation_text=f"Avg GF ({avg_gf:.1f})")
+
+    fig.add_trace(
+        go.Scatter(
+            x=standings_df["ga"],
+            y=standings_df["gf"],
+            mode="markers+text",
+            text=standings_df["team"],
+            textposition="top center",
+            textfont=dict(size=10),
+            customdata=standings_df[["rank", "points", "record", "gd", "ppg"]],
+            hovertemplate=(
+                "<b>#%{customdata[0]} %{text}</b><br>"
+                "Points: %{customdata[1]} (%{customdata[4]:.2f} PPG)<br>"
+                "Record: %{customdata[2]} · GD: %{customdata[3]}<br>"
+                "GF: %{y} · GA: %{x}<extra></extra>"
+            ),
+            marker=dict(size=sizes, color=colors, line=dict(width=1.4, color="#FFFFFF")),
+        )
+    )
+    fig.update_layout(
+        title="Live Premier League tactical map — Attack (GF) vs Defense (GA reversed: right = tighter defense)",
+        xaxis_title="Goals conceded (GA) — fewer on the right →",
+        yaxis_title="Goals scored (GF) — higher attack ↑",
+        xaxis=dict(autorange="reversed"),
+        height=440,
+        margin=dict(l=20, r=20, t=46, b=20),
+        showlegend=False,
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
 
 
 def _leaderboard_rps_chart(
@@ -479,16 +788,19 @@ st.session_state.setdefault("pred_result", None)
 st.session_state.setdefault("pred_signature", None)
 st.session_state.setdefault("pred_auto_run", True)
 st.session_state.setdefault("logged_signatures", set())
-st.session_state.setdefault("agent_messages", [
-    {
-        "role": "assistant",
-        "content": (
-            "Welcome to **YFoot AI Agent Studio**. Ask me to analyze any Premier League fixture "
-            "(for example, *\"Analyze Arsenal vs Chelsea\"* or *\"Predict Man City vs Liverpool\"*), "
-            "or ask *\"Who leads the 100-match Arena leaderboard?\"*."
-        ),
-    }
-])
+st.session_state.setdefault(
+    "agent_messages",
+    [
+        {
+            "role": "assistant",
+            "content": (
+                "Welcome to **YFoot AI Agent Studio**. Ask me to analyze any Premier League fixture "
+                "(for example, *\"Analyze Arsenal vs Chelsea\"* or *\"Predict Man City vs Liverpool\"*), "
+                "or ask *\"Who leads the 100-match Arena leaderboard?\"*."
+            ),
+        }
+    ],
+)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -512,12 +824,21 @@ def _select_live_pill_cb(fixture_map: dict[str, tuple[str, str]]) -> None:
         st.session_state["pred_auto_run"] = True
 
 
+def _load_fixture_and_jump_cb(home: str, away: str) -> None:
+    st.session_state["pred_home"] = home
+    st.session_state["pred_away"] = away
+    st.session_state["pred_auto_run"] = True
+    st.session_state["active_view"] = "Match predictor"
+
+
 def _clear_context_cb() -> None:
     st.session_state["pred_context"] = ""
 
 
 def _refresh_live_caches_cb() -> None:
     _get_live_fixtures_cached.clear()
+    _get_live_standings_cached.clear()
+    _get_live_news_cached.clear()
     _get_leaderboard_cached.clear()
     _get_eval_summary_cached.clear()
     yfoot_srv._CACHE._store.clear()
@@ -550,8 +871,8 @@ header_left, header_right = st.columns([3.0, 1.2], vertical_alignment="bottom")
 with header_left:
     st.title("YFoot Lite // Live Agent v2")
     st.caption(
-        "Medallion DuckDB ETL · Conservative temporal graph features · "
-        "Calibrated walk-forward ML · FastMCP 3.x & live intel arena"
+        "Medallion DuckDB ETL · Interactive temporal graph analytics · "
+        "Calibrated walk-forward ML · FastMCP 3.x & live PL pulse"
     )
 with header_right:
     with st.container(horizontal=True, horizontal_alignment="right"):
@@ -642,7 +963,6 @@ if active_view == "Match predictor":
             key="clear_ctx_btn",
         )
 
-        # Recompute signature after widget reads
         home_team = st.session_state["pred_home"]
         away_team = st.session_state["pred_away"]
         fetch_live = st.session_state["pred_fetch_live"]
@@ -654,7 +974,9 @@ if active_view == "Match predictor":
 
         act_run, act_log, act_spacer = st.columns([1.4, 1.5, 2.1], vertical_alignment="center")
         run_clicked = act_run.button(
-            "Run prediction (ML + AI Agent)" if not is_stale or st.session_state["pred_result"] is None else "Update prediction",
+            "Run prediction (ML + AI Agent)"
+            if not is_stale or st.session_state["pred_result"] is None
+            else "Update prediction",
             icon=":material/play_arrow:",
             type="primary",
             disabled=same_team,
@@ -713,7 +1035,10 @@ if active_view == "Match predictor":
             st.session_state["logged_signatures"].add(current_sig)
             _get_leaderboard_cached.clear()
             _get_eval_summary_cached.clear()
-            st.toast(f"Logged all 5 predictors for {home_team} vs {away_team} to Eval Ledger.", icon=":material/check_circle:")
+            st.toast(
+                f"Logged all 5 predictors for {home_team} vs {away_team} to Eval Ledger.",
+                icon=":material/check_circle:",
+            )
             st.rerun()
 
         analysis = st.session_state["pred_result"]
@@ -725,7 +1050,6 @@ if active_view == "Match predictor":
             feats = pred["features_used"]
             live_intel = analysis["live_intel"]
 
-            # Consensus summary banner
             verdicts = [all_models[k]["predicted_outcome"] for k in MODEL_ORDER if k in all_models]
             top_verdict = max(set(verdicts), key=verdicts.count)
             agree_n = verdicts.count(top_verdict)
@@ -742,7 +1066,6 @@ if active_view == "Match predictor":
                     color="blue",
                 )
 
-            # Equal-height bordered KPI cards for all 5 predictors
             k_cols = st.columns(5)
             for col, key_m in zip(k_cols, MODEL_ORDER):
                 m_res = all_models[key_m]
@@ -820,7 +1143,7 @@ if active_view == "Match predictor":
 
             with col_intel:
                 with st.container(border=True):
-                    st.markdown("#### AI Agent synthesis & live intel")
+                    st.markdown("#### AI Agent synthesis & live tale of the tape")
                     st.markdown(analysis["analyst_brief"])
                     st.caption(
                         f"Backend: `{analysis['synthesis_backend']}` · "
@@ -828,14 +1151,26 @@ if active_view == "Match predictor":
                     )
 
                     stds = live_intel.get("live_standings") or {}
-                    if stds.get("home") or stds.get("away"):
-                        std_rows = [x for x in [stds.get("home"), stds.get("away")] if x]
-                        st.caption("Live Premier League standings (ESPN)")
-                        st.dataframe(
-                            pd.DataFrame(std_rows),
-                            hide_index=True,
-                            width="stretch",
-                            alt="Live Premier League table for selected teams",
+                    h_std, a_std = stds.get("home"), stds.get("away")
+                    if h_std and a_std:
+                        t1, t2, t3 = st.columns(3)
+                        t1.metric(
+                            "Live PL rank",
+                            f"#{h_std['rank']} vs #{a_std['rank']}",
+                            f"{a_std['rank'] - h_std['rank']:+d} edge",
+                            border=True,
+                        )
+                        t2.metric(
+                            "Live points",
+                            f"{h_std['points']} vs {a_std['points']}",
+                            f"{h_std['points'] - a_std['points']:+d} pts",
+                            border=True,
+                        )
+                        t3.metric(
+                            "Goal diff (GD)",
+                            f"{h_std['gd']} vs {a_std['gd']}",
+                            f"{h_std.get('gd_num', 0) - a_std.get('gd_num', 0):+d}",
+                            border=True,
                         )
 
                     headlines = live_intel.get("headlines") or []
@@ -868,7 +1203,340 @@ if active_view == "Match predictor":
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  VIEW 2: AI AGENT STUDIO (CONVERSATIONAL MCP TRACE)
+#  VIEW 2: LIVE PL PULSE (DYNAMIC REAL-TIME TABLE, TACTICAL QUADRANT & NEWS)
+# ──────────────────────────────────────────────────────────────────────────────
+
+elif active_view == "Live PL pulse":
+    h_cur = st.session_state["pred_home"]
+    a_cur = st.session_state["pred_away"]
+
+    st.subheader("Live Premier League pulse — real-time standings, tactical map & news stream")
+    st.caption(
+        "Live season data fetched dynamically via ESPN Premier League public API & Google News RSS "
+        "(zero API keys required) to contextualize pre-match predictions."
+    )
+
+    std_payload = _get_live_standings_cached()
+    sb_payload = _get_live_fixtures_cached()
+    news_payload = _get_live_news_cached(14)
+
+    standings_rows = std_payload.get("standings") or []
+    if standings_rows:
+        df_std = pd.DataFrame(standings_rows)
+        leader = df_std.iloc[0]
+        second = df_std.iloc[1] if len(df_std) > 1 else leader
+        fourth = df_std.iloc[3] if len(df_std) > 3 else leader
+        eighteenth = df_std.iloc[17] if len(df_std) > 17 else df_std.iloc[-1]
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(
+            "League leader",
+            str(leader["team"]),
+            f"{leader['points']} pts ({leader['ppg']:.2f} PPG)",
+            delta_color="off",
+            border=True,
+            height="stretch",
+        )
+        m2.metric(
+            "Title gap (#1 vs #2)",
+            f"+{int(leader['points']) - int(second['points'])} pts",
+            f"Over {second['team']}",
+            delta_color="off",
+            border=True,
+            height="stretch",
+        )
+        m3.metric(
+            "Top-4 UCL cutoff",
+            f"{fourth['points']} pts",
+            f"#4 {fourth['team']}",
+            delta_color="off",
+            border=True,
+            height="stretch",
+        )
+        m4.metric(
+            "Relegation line (#18)",
+            f"{eighteenth['points']} pts",
+            f"{eighteenth['team']}",
+            delta_color="off",
+            border=True,
+            height="stretch",
+        )
+
+        # Attack vs Defense Tactical Map
+        with st.container(border=True):
+            st.plotly_chart(
+                _live_attack_defense_quadrant(df_std, h_cur, a_cur),
+                width="stretch",
+                key="live_attack_defense_chart",
+                alt="Scatter plot of live Premier League goals scored versus goals conceded",
+            )
+            st.caption(
+                "**How to read this tactical map:** Top-right = **Elite** (high scoring + tight defense). "
+                "Top-left = **High-tempo entertainers** (score and concede freely). "
+                "Bottom-right = **Pragmatic/low-block**. Bottom-left = **Relegation danger**. "
+                f"Bubble size = Points · Black = {h_cur} · Red = {a_cur} · Green = Top-4 · Crimson = Bottom-3."
+            )
+
+        left_tbl, right_feed = st.columns([1.35, 1.0], gap="medium")
+        with left_tbl:
+            with st.container(border=True):
+                st.markdown("#### Live standings table")
+                zone = st.segmented_control(
+                    "Filter table zone",
+                    options=["All 20", "Top 6", "Mid-table (7–14)", "Relegation (15–20)"],
+                    default="All 20",
+                    key="live_zone_filter",
+                    label_visibility="collapsed",
+                ) or "All 20"
+
+                if zone == "Top 6":
+                    view_df = df_std[df_std["rank"] <= 6]
+                elif zone == "Mid-table (7–14)":
+                    view_df = df_std[(df_std["rank"] >= 7) & (df_std["rank"] <= 14)]
+                elif zone == "Relegation (15–20)":
+                    view_df = df_std[df_std["rank"] >= 15]
+                else:
+                    view_df = df_std
+
+                max_pts = max(int(df_std["points"].max()), 1)
+                st.dataframe(
+                    view_df[["rank", "team", "played", "record", "gf", "ga", "gd", "points", "ppg"]],
+                    hide_index=True,
+                    width="stretch",
+                    height=440,
+                    column_config={
+                        "rank": st.column_config.NumberColumn("#", width="small"),
+                        "team": st.column_config.TextColumn("Club"),
+                        "played": st.column_config.NumberColumn("MP", width="small"),
+                        "record": st.column_config.TextColumn("W-D-L", width="small"),
+                        "gf": st.column_config.NumberColumn("GF", width="small"),
+                        "ga": st.column_config.NumberColumn("GA", width="small"),
+                        "gd": st.column_config.TextColumn("GD", width="small"),
+                        "points": st.column_config.ProgressColumn(
+                            "Pts", min_value=0, max_value=max_pts, format="%d"
+                        ),
+                        "ppg": st.column_config.ProgressColumn(
+                            "PPG", min_value=0.0, max_value=3.0, format="%.2f"
+                        ),
+                    },
+                    alt="Live Premier League standings table with points and PPG progress bars",
+                )
+
+        with right_feed:
+            with st.container(border=True):
+                st.markdown("#### Upcoming fixtures (1-click predict)")
+                pl_live = [f for f in sb_payload.get("fixtures", []) if f.get("in_warehouse")]
+                if pl_live:
+                    for idx_f, fx in enumerate(pl_live[:5]):
+                        c_fx, c_go = st.columns([2.2, 1.0], vertical_alignment="center")
+                        c_fx.markdown(
+                            f"**{fx['home_team']} vs {fx['away_team']}**  \n"
+                            f":gray[{fx['date']} · {fx['status'].replace('STATUS_', '').title()}]"
+                        )
+                        c_go.button(
+                            "Predict",
+                            icon=":material/arrow_forward:",
+                            on_click=_load_fixture_and_jump_cb,
+                            args=(fx["home_team"], fx["away_team"]),
+                            width="stretch",
+                            key=f"jump_live_fx_{idx_f}",
+                        )
+                else:
+                    st.caption("No warehouse-matched Premier League fixtures scheduled on today's scoreboard.")
+
+            with st.container(border=True):
+                st.markdown("#### Live news & injury pulse")
+                news_filter = st.segmented_control(
+                    "Filter news",
+                    options=["All headlines", "Injury / doubt alerts", "Selected matchup"],
+                    default="All headlines",
+                    key="live_news_filter",
+                    label_visibility="collapsed",
+                ) or "All headlines"
+
+                articles = news_payload.get("articles") or []
+                if news_filter == "Injury / doubt alerts":
+                    articles = [a for a in articles if a.get("injury_signals", 0) > 0]
+                elif news_filter == "Selected matchup":
+                    toks = [h_cur.lower().split()[0], a_cur.lower().split()[0]]
+                    articles = [
+                        a
+                        for a in articles
+                        if any(tok in f"{a.get('title', '')} {a.get('summary', '')}".lower() for tok in toks)
+                    ]
+
+                if articles:
+                    for art in articles[:8]:
+                        inj_n = art.get("injury_signals", 0)
+                        badge_txt = f" :orange-badge[{inj_n} injury signal]" if inj_n > 0 else ""
+                        st.markdown(
+                            f"- **[{art.get('origin', 'Web')} · {art.get('published', '')}]** "
+                            f"{art.get('title', '')}{badge_txt}"
+                        )
+                else:
+                    st.caption("No headlines match this filter right now.")
+    else:
+        st.info(
+            "Live ESPN Premier League standings are currently unreachable (offline mode). "
+            "Historical warehouse analytics & Match Predictor remain fully operational.",
+            title="Offline fallback",
+        )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  VIEW 3: INTERACTIVE TEMPORAL GRAPH EXPLORER
+# ──────────────────────────────────────────────────────────────────────────────
+
+elif active_view == "Temporal graph":
+    h_cur = st.session_state["pred_home"]
+    a_cur = st.session_state["pred_away"]
+
+    st.subheader("Interactive temporal match graph explorer")
+    st.caption(
+        "Explore how Premier League dominance propagates through a time-decayed directed NetworkX graph "
+        "(strictly built on matches before kickoff to prevent future data leakage)."
+    )
+
+    with st.container(border=True):
+        g_ctrl1, g_ctrl2, g_ctrl3 = st.columns([1.2, 1.3, 1.5], vertical_alignment="bottom")
+        window_days = g_ctrl1.segmented_control(
+            "Lookback window",
+            options=[90, 180, 365, 730],
+            default=365,
+            format_func=lambda d: f"{d}d",
+            key="graph_window_days",
+        ) or 365
+        layout_mode = g_ctrl2.segmented_control(
+            "Graph layout",
+            options=["Ranked circle", "Kamada-Kawai", "Spring"],
+            default="Ranked circle",
+            key="graph_layout_mode",
+        ) or "Ranked circle"
+        focus_mode = g_ctrl3.segmented_control(
+            "Club focus",
+            options=["All clubs", "Matchup & direct links", "Top 10 by PageRank"],
+            default="All clubs",
+            key="graph_focus_mode",
+        ) or "All clubs"
+
+        g_ctrl4, g_ctrl5 = st.columns([1.4, 2.0], vertical_alignment="bottom")
+        size_metric = g_ctrl4.segmented_control(
+            "Node size metric",
+            options=["PageRank", "Out-strength", "Net dominance"],
+            default="PageRank",
+            key="graph_size_metric",
+        ) or "PageRank"
+        min_weight = g_ctrl5.slider(
+            "Minimum edge dominance weight (filter weak ties)",
+            min_value=0.0,
+            max_value=4.0,
+            value=0.8,
+            step=0.2,
+            key="graph_min_weight",
+        )
+
+    snapshot = _load_graph_snapshot(str(yfoot_srv.DB_PATH), window_days=int(window_days))
+    g_fig, pr_table, g_summary = _build_interactive_graph_figure(
+        snapshot,
+        home_team=h_cur,
+        away_team=a_cur,
+        layout_mode=layout_mode,
+        focus_mode=focus_mode,
+        size_metric=size_metric,
+        min_weight=float(min_weight),
+    )
+
+    # Top Graph KPIs
+    gk1, gk2, gk3, gk4 = st.columns(4)
+    gk1.metric("Window span", snapshot["date_range"], f"{snapshot['matches_in_window']} matches", delta_color="off", border=True, height="stretch")
+    gk2.metric("Active graph", f"{g_summary['nodes_shown']} clubs", f"{g_summary['edges_shown']} strong links", delta_color="off", border=True, height="stretch")
+    gk3.metric(
+        f"{h_cur} → {a_cur} edge",
+        f"{g_summary['direct_h_to_a']:.2f}",
+        "Home dominance weight",
+        delta_color="off",
+        border=True,
+        height="stretch",
+    )
+    gk4.metric(
+        f"{a_cur} → {h_cur} edge",
+        f"{g_summary['direct_a_to_h']:.2f}",
+        "Away dominance weight",
+        delta_color="off",
+        border=True,
+        height="stretch",
+    )
+
+    g_left, g_right = st.columns([1.75, 1.0], gap="medium")
+    with g_left:
+        with st.container(border=True):
+            st.plotly_chart(
+                g_fig,
+                width="stretch",
+                key="temporal_graph_chart",
+                alt="Interactive directed NetworkX Premier League temporal match graph",
+            )
+    with g_right:
+        with st.container(border=True):
+            st.markdown(f"#### {window_days}-day network rankings")
+            st.dataframe(
+                pr_table,
+                hide_index=True,
+                width="stretch",
+                height=520,
+                column_config={
+                    "Rank": st.column_config.NumberColumn("#", width="small"),
+                    "PageRank": st.column_config.ProgressColumn(
+                        "PageRank",
+                        min_value=0.0,
+                        max_value=float(pr_table["PageRank"].max()) * 1.05 if not pr_table.empty else 0.1,
+                        format="%.4f",
+                    ),
+                    "Elo": st.column_config.NumberColumn("Elo", format="%.0f"),
+                    "Out-str": st.column_config.NumberColumn("Out", format="%.1f"),
+                    "Net dom": st.column_config.NumberColumn("Net", format="%+.1f"),
+                },
+                alt="Premier League NetworkX PageRank and dominance rankings",
+            )
+
+    # Second chart: PageRank vs Elo Overperformance Scatter
+    with st.container(border=True):
+        st.plotly_chart(
+            _pagerank_vs_elo_chart(snapshot, h_cur, a_cur),
+            width="stretch",
+            key="graph_pr_vs_elo_chart",
+            alt="Scatter plot of NetworkX PageRank versus Elo rating across Premier League clubs",
+        )
+
+    # Clear mainstream pedagogical explanations
+    with st.container(border=True):
+        st.markdown("#### How to read the temporal match graph (plain-English guide)")
+        e1, e2, e3 = st.columns(3, gap="medium")
+        with e1:
+            st.markdown(
+                "**1. Directed weighted edges (`Winner → Loser`)**  \n"
+                "Every Premier League result adds a directed link from winner to loser weighted by "
+                "`(1 + goal difference) × exp(-0.5 × age/365)`. Recent emphatic wins shine brightly; "
+                "old matches fade smoothly."
+            )
+        with e2:
+            st.markdown(
+                "**2. Why PageRank beats raw wins**  \n"
+                "Originally built by Google to rank web pages, **PageRank** rewards beating *strong* rivals. "
+                "Defeating #1 transfers far more prestige than beating #20 — capturing schedule strength "
+                "and indirect comparison chains (`A beat B who beat C`)."
+            )
+        with e3:
+            st.markdown(
+                "**3. Zero-leakage discipline**  \n"
+                "For every historical match trained or evaluated in YFoot Lite, the graph is reconstructed "
+                "strictly on matches with `date < match_date`. Compare `90d` (hot momentum) vs `730d` "
+                "(structural hierarchy) above."
+            )
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  VIEW 4: AI AGENT STUDIO (CONVERSATIONAL MCP TRACE)
 # ──────────────────────────────────────────────────────────────────────────────
 
 elif active_view == "AI Agent studio":
@@ -995,7 +1663,7 @@ elif active_view == "AI Agent studio":
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  VIEW 3: ARENA LEADERBOARD
+#  VIEW 5: ARENA LEADERBOARD
 # ──────────────────────────────────────────────────────────────────────────────
 
 elif active_view == "Arena leaderboard":
@@ -1090,7 +1758,7 @@ elif active_view == "Arena leaderboard":
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  VIEW 4: COHORT INSIGHTS (12 vs 50 vs 100 MATCHES)
+#  VIEW 6: COHORT INSIGHTS (12 vs 50 vs 100 MATCHES)
 # ──────────────────────────────────────────────────────────────────────────────
 
 elif active_view == "Cohort insights":
@@ -1206,7 +1874,7 @@ elif active_view == "Cohort insights":
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  VIEW 5: COUNTERFACTUAL WHAT-IF LAB (`@st.fragment`)
+#  VIEW 7: COUNTERFACTUAL WHAT-IF LAB (`@st.fragment`)
 # ──────────────────────────────────────────────────────────────────────────────
 
 elif active_view == "What-if lab":
@@ -1278,36 +1946,7 @@ elif active_view == "What-if lab":
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  VIEW 6: TEMPORAL GRAPH EXPLORER
-# ──────────────────────────────────────────────────────────────────────────────
-
-elif active_view == "Temporal graph":
-    h_cur = st.session_state["pred_home"]
-    a_cur = st.session_state["pred_away"]
-    snapshot = _load_graph_snapshot(str(yfoot_srv.DB_PATH))
-    g_fig, pr_table = _build_graph_figure(snapshot, h_cur, a_cur)
-
-    g_left, g_right = st.columns([1.8, 1.0], gap="medium")
-    with g_left:
-        st.plotly_chart(
-            g_fig,
-            width="stretch",
-            key="temporal_graph_chart",
-            alt="Directed NetworkX Premier League temporal match graph",
-        )
-    with g_right:
-        with st.container(border=True):
-            st.markdown("#### 365-day NetworkX PageRank standings")
-            st.dataframe(
-                pr_table,
-                width="stretch",
-                height=500,
-                alt="365-day Premier League PageRank standings",
-            )
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-#  VIEW 7: TEMPORAL CV PROOF & EVAL LEDGER
+#  VIEW 8: TEMPORAL CV PROOF & EVAL LEDGER
 # ──────────────────────────────────────────────────────────────────────────────
 
 elif active_view == "CV & ledger":

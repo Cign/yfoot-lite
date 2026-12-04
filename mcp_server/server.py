@@ -607,18 +607,117 @@ def _fetch_espn_standings() -> dict[str, dict[str, Any]]:
         for e in entries:
             name = e.get("team", {}).get("displayName", "")
             stats = {s["name"]: s.get("displayValue", s.get("value", "")) for s in e.get("stats", [])}
+            played = int(float(stats.get("gamesPlayed", 0) or 0))
+            pts = int(float(stats.get("points", 0) or 0))
+            gf = int(float(stats.get("pointsFor", 0) or 0))
+            ga = int(float(stats.get("pointsAgainst", 0) or 0))
+            wins = int(float(stats.get("wins", 0) or 0))
+            draws = int(float(stats.get("ties", 0) or 0))
+            losses = int(float(stats.get("losses", 0) or 0))
+            gd_num = gf - ga
             table[name.lower()] = {
                 "team": name,
                 "rank": int(float(stats.get("rank", 0) or 0)),
-                "played": int(float(stats.get("gamesPlayed", 0) or 0)),
-                "points": int(float(stats.get("points", 0) or 0)),
-                "record": str(stats.get("overall", "")),
-                "gd": str(stats.get("pointDifferential", "0")),
+                "played": played,
+                "wins": wins,
+                "draws": draws,
+                "losses": losses,
+                "gf": gf,
+                "ga": ga,
+                "gd_num": gd_num,
+                "gd": f"{gd_num:+d}",
+                "points": pts,
+                "ppg": round(pts / max(played, 1), 2),
+                "record": str(stats.get("overall", f"{wins}-{draws}-{losses}")),
             }
         _CACHE.set("espn_pl_standings", table, ttl=300.0)
         return table
     except Exception:
         return {}
+
+
+@mcp.tool()
+def yfoot_live_standings() -> dict[str, Any]:
+    """Return the full live 20-team Premier League table (rank, points, GF, GA, GD, PPG) from ESPN."""
+    table = _fetch_espn_standings()
+    rows = sorted(table.values(), key=lambda x: (x["rank"], -x["points"]))
+    return {
+        "source": "espn-live-standings" if rows else "offline-fallback",
+        "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+        "count": len(rows),
+        "standings": rows,
+    }
+
+
+@mcp.tool()
+def yfoot_live_news(limit: int = 12) -> dict[str, Any]:
+    """Return latest Premier League news & injury headlines from ESPN + Google News RSS."""
+    cache_key = f"pl_live_news:{limit}"
+    cached = _CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    items: list[dict[str, Any]] = []
+    sources: list[str] = []
+    try:
+        data = json.loads(
+            _http_get_bytes(
+                f"https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/news?limit={max(5, min(limit, 20))}",
+                timeout=6.0,
+            )
+        )
+        for art in data.get("articles", []):
+            hl = str(art.get("headline", "")).strip()
+            desc = str(art.get("description", "")).strip()[:220]
+            if hl:
+                items.append(
+                    {
+                        "title": hl,
+                        "summary": desc,
+                        "published": str(art.get("published", ""))[:10],
+                        "origin": "ESPN PL",
+                        "injury_signals": InjurySignalDetector.score_text(f"{hl} {desc}"),
+                    }
+                )
+        if items:
+            sources.append("espn-news")
+    except Exception:
+        pass
+
+    try:
+        rss_url = (
+            "https://news.google.com/rss/search?"
+            f"q={urllib.parse.quote('Premier League injury news team updates')}&hl=en-GB&gl=GB&ceid=GB:en"
+        )
+        root = ET.fromstring(_http_get_bytes(rss_url, timeout=6.0))
+        g_cnt = 0
+        for item in root.findall(".//item")[:6]:
+            title = html.unescape(item.findtext("title") or "").strip()
+            pub = (item.findtext("pubDate") or "").strip()[:16]
+            if title:
+                items.append(
+                    {
+                        "title": title,
+                        "summary": "",
+                        "published": pub,
+                        "origin": "Google News RSS",
+                        "injury_signals": InjurySignalDetector.score_text(title),
+                    }
+                )
+                g_cnt += 1
+        if g_cnt:
+            sources.append("google-news-rss")
+    except Exception:
+        pass
+
+    res = {
+        "source": "+".join(sources) if sources else "offline-fallback",
+        "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+        "count": len(items),
+        "articles": items,
+    }
+    _CACHE.set(cache_key, res, ttl=180.0)
+    return res
 
 
 def _match_standing(team: str, standings: dict[str, dict[str, Any]]) -> Optional[dict[str, Any]]:
