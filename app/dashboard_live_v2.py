@@ -146,7 +146,8 @@ def _load_graph_snapshot(db_path_str: str, window_days: int = 365) -> dict[str, 
     start_dt = latest_dt - pd.Timedelta(days=window_days)
     G = build_match_graph(df, latest_dt, window_days=window_days)
 
-    pr = nx.pagerank(G, weight="weight", alpha=0.85) if G.number_of_edges() else {}
+    # Edges are Winner -> Loser; reverse for PageRank so prestige flows Loser -> Winner
+    pr = nx.pagerank(G.reverse(), weight="weight", alpha=0.85) if G.number_of_edges() else {}
     out_str = dict(G.out_degree(weight="weight")) if G.number_of_edges() else {}
     in_str = dict(G.in_degree(weight="weight")) if G.number_of_edges() else {}
     try:
@@ -165,13 +166,13 @@ def _load_graph_snapshot(db_path_str: str, window_days: int = 365) -> dict[str, 
         if pd.notna(row.get("away_elo")):
             id_to_elo[row["away_team_id"]] = float(row["away_elo"])
 
-    # Precompute 3 clean layouts
+    # Precompute 3 clean layouts (circle uses r=0.85 so perimeter labels have generous clearance)
     ordered_nodes = sorted(G.nodes(), key=lambda n: pr.get(n, 0.0), reverse=True)
     n_cnt = max(len(ordered_nodes), 1)
     circle_pos = {
         node: (
-            math.sin(2.0 * math.pi * idx / n_cnt),
-            math.cos(2.0 * math.pi * idx / n_cnt),
+            0.85 * math.sin(2.0 * math.pi * idx / n_cnt),
+            0.85 * math.cos(2.0 * math.pi * idx / n_cnt),
         )
         for idx, node in enumerate(ordered_nodes)
     }
@@ -216,7 +217,7 @@ def _load_graph_snapshot(db_path_str: str, window_days: int = 365) -> dict[str, 
     matches_in_window = int(((df["date_dt"] >= start_dt) & (df["date_dt"] < latest_dt)).sum())
     return {
         "window_days": window_days,
-        "date_range": f"{start_dt.strftime('%Y-%m-%d')} → {(latest_dt - pd.Timedelta(days=1)).strftime('%Y-%m-%d')}",
+        "date_range": f"{start_dt.strftime('%y-%m-%d')} → {(latest_dt - pd.Timedelta(days=1)).strftime('%y-%m-%d')}",
         "matches_in_window": matches_in_window,
         "edges": edges,
         "nodes": nodes,
@@ -256,45 +257,64 @@ def _simplex_chart(probs: dict[str, float], home: str, away: str, title: str = "
 def _multi_model_comparison_chart(
     all_models: dict[str, dict[str, Any]], home: str, away: str
 ) -> go.Figure:
-    keys = [k for k in MODEL_ORDER if k in all_models]
+    """Clean 100% horizontal stacked 1X2 bar chart — zero label collision, instant comparison."""
+    keys = [k for k in MODEL_ORDER if k in all_models][::-1]  # Put AI Agent at top
     names = [MODEL_SHORT.get(k, k) for k in keys]
+
+    h_vals = [all_models[k]["probabilities"]["home_win"] * 100.0 for k in keys]
+    d_vals = [all_models[k]["probabilities"]["draw"] * 100.0 for k in keys]
+    a_vals = [all_models[k]["probabilities"]["away_win"] * 100.0 for k in keys]
 
     fig = go.Figure(
         data=[
             go.Bar(
                 name=f"{home} (1)",
-                x=names,
-                y=[all_models[k]["probabilities"]["home_win"] * 100 for k in keys],
-                text=[f"{all_models[k]['probabilities']['home_win']*100:.1f}%" for k in keys],
-                textposition="outside",
+                y=names,
+                x=h_vals,
+                orientation="h",
+                text=[f"{v:.1f}%" if v >= 8.5 else "" for v in h_vals],
+                textposition="inside",
+                insidetextanchor="middle",
+                textfont=dict(color="#FFFFFF", size=12),
+                hovertemplate=f"<b>%{{y}}</b><br>{home} Win (1): %{{x:.1f}}%<extra></extra>",
                 marker_color="#18181B",
             ),
             go.Bar(
                 name="Draw (X)",
-                x=names,
-                y=[all_models[k]["probabilities"]["draw"] * 100 for k in keys],
-                text=[f"{all_models[k]['probabilities']['draw']*100:.1f}%" for k in keys],
-                textposition="outside",
+                y=names,
+                x=d_vals,
+                orientation="h",
+                text=[f"{v:.1f}%" if v >= 8.5 else "" for v in d_vals],
+                textposition="inside",
+                insidetextanchor="middle",
+                textfont=dict(color="#FFFFFF", size=12),
+                hovertemplate="<b>%{y}</b><br>Draw (X): %{x:.1f}%<extra></extra>",
                 marker_color="#71717A",
             ),
             go.Bar(
                 name=f"{away} (2)",
-                x=names,
-                y=[all_models[k]["probabilities"]["away_win"] * 100 for k in keys],
-                text=[f"{all_models[k]['probabilities']['away_win']*100:.1f}%" for k in keys],
-                textposition="outside",
+                y=names,
+                x=a_vals,
+                orientation="h",
+                text=[f"{v:.1f}%" if v >= 8.5 else "" for v in a_vals],
+                textposition="inside",
+                insidetextanchor="middle",
+                textfont=dict(color="#FFFFFF", size=12),
+                hovertemplate=f"<b>%{{y}}</b><br>{away} Win (2): %{{x:.1f}}%<extra></extra>",
                 marker_color="#C8161D",
             ),
         ]
     )
     fig.update_layout(
-        barmode="group",
-        title=f"1X2 probability comparison — {home} vs {away}",
-        yaxis_title="Probability (%)",
-        yaxis=dict(range=[0, 105]),
-        height=355,
-        margin=dict(l=20, r=20, t=48, b=20),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        barmode="stack",
+        title=f"1X2 probability split across predictors — {home} vs {away}",
+        xaxis_title="Calibrated probability (%)",
+        xaxis=dict(range=[0, 100], ticksuffix="%", showgrid=False),
+        yaxis=dict(showgrid=False),
+        height=300,
+        bargap=0.28,
+        margin=dict(l=20, r=20, t=52, b=25),
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="right", x=1),
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
     )
@@ -309,8 +329,9 @@ def _build_interactive_graph_figure(
     focus_mode: str,
     size_metric: str,
     min_weight: float,
+    show_all_labels: bool = False,
 ) -> tuple[go.Figure, pd.DataFrame, dict[str, Any]]:
-    """Build an interactive, filtered directed graph figure + ranking table + matchup stats."""
+    """Build a crisp, non-overlapping directed match graph with arrowheads and radial labels."""
     pos_key = {
         "Ranked circle": "pos_circle",
         "Kamada-Kawai": "pos_kk",
@@ -320,7 +341,6 @@ def _build_interactive_graph_figure(
     all_nodes = snapshot["nodes"]
     all_edges = snapshot["edges"]
 
-    # Filter nodes by focus mode
     if focus_mode == "Top 10 by PageRank":
         keep_names = {n["name"] for n in all_nodes[:10]} | {home_team, away_team}
     elif focus_mode == "Matchup & direct links":
@@ -336,13 +356,13 @@ def _build_interactive_graph_figure(
     nodes = [n for n in all_nodes if n["name"] in keep_names]
     pos_by_name = {n["name"]: n[pos_key] for n in nodes}
 
-    # Partition edges into background vs highlighted (touching Home or Away)
     bg_x: list[float | None] = []
     bg_y: list[float | None] = []
     home_x: list[float | None] = []
     home_y: list[float | None] = []
     away_x: list[float | None] = []
     away_y: list[float | None] = []
+    arrow_annotations: list[dict[str, Any]] = []
 
     kept_edges = 0
     direct_h_to_a = 0.0
@@ -362,14 +382,29 @@ def _build_interactive_graph_figure(
         if u == home_team:
             home_x.extend([x0, x1, None])
             home_y.extend([y0, y1, None])
+            arrow_annotations.append(
+                dict(
+                    ax=x0, ay=y0, x=x0 + 0.82 * (x1 - x0), y=y0 + 0.82 * (y1 - y0),
+                    xref="x", yref="y", axref="x", ayref="y",
+                    showarrow=True, arrowhead=2, arrowsize=1.1, arrowwidth=1.6,
+                    arrowcolor="rgba(24,24,27,0.72)", text="",
+                )
+            )
         elif u == away_team:
             away_x.extend([x0, x1, None])
             away_y.extend([y0, y1, None])
+            arrow_annotations.append(
+                dict(
+                    ax=x0, ay=y0, x=x0 + 0.82 * (x1 - x0), y=y0 + 0.82 * (y1 - y0),
+                    xref="x", yref="y", axref="x", ayref="y",
+                    showarrow=True, arrowhead=2, arrowsize=1.1, arrowwidth=1.6,
+                    arrowcolor="rgba(200,22,29,0.72)", text="",
+                )
+            )
         else:
             bg_x.extend([x0, x1, None])
             bg_y.extend([y0, y1, None])
 
-    # Node sizing & colors
     metric_col = {
         "PageRank": "pagerank",
         "Out-strength": "out_strength",
@@ -380,7 +415,7 @@ def _build_interactive_graph_figure(
         norm_vals = (raw_vals - raw_vals.min()) / (raw_vals.max() - raw_vals.min())
     else:
         norm_vals = np.full(len(nodes), 0.5)
-    node_sizes = [18.0 + float(nv) * 32.0 for nv in norm_vals]
+    node_sizes = [18.0 + float(nv) * 30.0 for nv in norm_vals]
 
     node_colors = []
     for n in nodes:
@@ -405,37 +440,77 @@ def _build_interactive_graph_figure(
         for n in nodes
     ]
 
+    # Radial outer labels on Ranked Circle with angle-aware anchoring (0% overlap); selective elsewhere
+    if layout_mode == "Ranked circle":
+        label_x = []
+        label_y = []
+        label_pos = []
+        for n in nodes:
+            px, py = n[pos_key]
+            ang = math.atan2(py, px)
+            lx = 1.03 * math.cos(ang)
+            ly = 1.03 * math.sin(ang)
+            label_x.append(lx)
+            label_y.append(ly)
+            if abs(math.cos(ang)) < 0.28:
+                label_pos.append("top center" if py >= 0 else "bottom center")
+            elif math.cos(ang) >= 0:
+                label_pos.append("middle right")
+            else:
+                label_pos.append("middle left")
+        label_texts = [f"#{n['pr_rank']} {n['name']}" for n in nodes]
+        node_mode = "markers"
+        extra_label_trace = go.Scatter(
+            x=label_x,
+            y=label_y,
+            mode="text",
+            text=label_texts,
+            textposition=label_pos,
+            textfont=dict(size=10.5, color="#1C1917"),
+            hoverinfo="none",
+            showlegend=False,
+        )
+    else:
+        label_texts = [
+            f"#{n['pr_rank']} {n['name']}"
+            if (show_all_labels or n["pr_rank"] <= 6 or n["name"] in (home_team, away_team))
+            else ""
+            for n in nodes
+        ]
+        node_mode = "markers+text"
+        extra_label_trace = None
+
     traces = [
         go.Scatter(
             x=bg_x,
             y=bg_y,
             mode="lines",
             name="Other rivalries",
-            line=dict(width=0.75, color="rgba(120,113,108,0.22)"),
+            line=dict(width=0.7, color="rgba(120,113,108,0.18)"),
             hoverinfo="none",
         ),
         go.Scatter(
             x=home_x,
             y=home_y,
             mode="lines",
-            name=f"{home_team} dominance links",
-            line=dict(width=2.1, color="rgba(24,24,27,0.72)"),
+            name=f"{home_team} → defeated rivals",
+            line=dict(width=2.0, color="rgba(24,24,27,0.68)"),
             hoverinfo="none",
         ),
         go.Scatter(
             x=away_x,
             y=away_y,
             mode="lines",
-            name=f"{away_team} dominance links",
-            line=dict(width=2.1, color="rgba(200,22,29,0.72)"),
+            name=f"{away_team} → defeated rivals",
+            line=dict(width=2.0, color="rgba(200,22,29,0.68)"),
             hoverinfo="none",
         ),
         go.Scatter(
             x=[n[pos_key][0] for n in nodes],
             y=[n[pos_key][1] for n in nodes],
-            mode="markers+text",
+            mode=node_mode,
             name="Clubs",
-            text=[f"#{n['pr_rank']} {n['name']}" for n in nodes],
+            text=label_texts if node_mode == "markers+text" else None,
             textposition="top center",
             textfont=dict(size=10.5),
             hovertext=node_hover,
@@ -447,19 +522,22 @@ def _build_interactive_graph_figure(
             ),
         ),
     ]
+    if extra_label_trace is not None:
+        traces.append(extra_label_trace)
 
     fig = go.Figure(data=traces)
     fig.update_layout(
         title=(
-            f"Directed match dominance graph ({snapshot['window_days']}d · {layout_mode}) — "
+            f"Directed match dominance ({snapshot['window_days']}d · {layout_mode}) — "
             f"Black: {home_team} · Red: {away_team} · Blue: Top-4"
         ),
         showlegend=True,
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
-        height=560,
-        xaxis=dict(visible=False, range=[-1.3, 1.3] if layout_mode == "Ranked circle" else None),
-        yaxis=dict(visible=False, range=[-1.25, 1.32] if layout_mode == "Ranked circle" else None),
-        margin=dict(l=10, r=10, t=58, b=10),
+        legend=dict(orientation="h", yanchor="top", y=-0.03, xanchor="center", x=0.5),
+        height=600,
+        annotations=arrow_annotations[:36],
+        xaxis=dict(visible=False, range=[-1.75, 1.75] if layout_mode == "Ranked circle" else None),
+        yaxis=dict(visible=False, range=[-1.28, 1.28] if layout_mode == "Ranked circle" else None),
+        margin=dict(l=10, r=10, t=46, b=42),
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
     )
@@ -488,9 +566,12 @@ def _build_interactive_graph_figure(
 
 
 def _pagerank_vs_elo_chart(
-    snapshot: dict[str, Any], home_team: str, away_team: str
+    snapshot: dict[str, Any],
+    home_team: str,
+    away_team: str,
+    show_all_labels: bool = False,
 ) -> go.Figure:
-    """Scatter plot contrasting NetworkX PageRank against Elo to reveal giant-killers."""
+    """Scatter plot contrasting NetworkX PageRank against Elo with non-overlapping labels."""
     df_n = pd.DataFrame(snapshot["nodes"])
     colors = [
         "#18181B" if r == home_team else ("#C8161D" if r == away_team else "#57534E")
@@ -499,12 +580,17 @@ def _pagerank_vs_elo_chart(
     sizes = [18 if r in (home_team, away_team) else 11 for r in df_n["name"]]
 
     fig = go.Figure()
-    # Linear fit reference line
+    x_vals = df_n["elo"].to_numpy(dtype=float)
+    y_vals = df_n["pagerank"].to_numpy(dtype=float)
+    highlight_set = {home_team, away_team} | set(df_n.head(4)["name"])
+
     if len(df_n) >= 3:
-        x_vals = df_n["elo"].to_numpy(dtype=float)
-        y_vals = df_n["pagerank"].to_numpy(dtype=float)
         slope, intercept = np.polyfit(x_vals, y_vals, 1)
-        xs = np.linspace(x_vals.min() - 15, x_vals.max() + 15, 40)
+        residuals = np.abs(y_vals - (slope * x_vals + intercept))
+        top_res_idx = np.argsort(residuals)[-3:]
+        for idx_r in top_res_idx:
+            highlight_set.add(str(df_n.iloc[int(idx_r)]["name"]))
+        xs = np.linspace(x_vals.min() - 20, x_vals.max() + 20, 40)
         fig.add_trace(
             go.Scatter(
                 x=xs,
@@ -516,29 +602,39 @@ def _pagerank_vs_elo_chart(
             )
         )
 
+    labels = [
+        r if (show_all_labels or r in highlight_set) else ""
+        for r in df_n["name"]
+    ]
     fig.add_trace(
         go.Scatter(
             x=df_n["elo"],
             y=df_n["pagerank"],
             mode="markers+text",
-            text=df_n["name"],
+            text=labels,
             textposition="top center",
-            textfont=dict(size=10),
+            textfont=dict(size=10.5),
             name="Premier League clubs",
+            customdata=df_n[["name", "pr_rank", "net_strength"]],
             hovertemplate=(
-                "<b>%{text}</b><br>"
+                "<b>#%{customdata[1]} %{customdata[0]}</b><br>"
                 "Elo: %{x:.1f}<br>"
-                "PageRank: %{y:.5f}<extra></extra>"
+                "PageRank: %{y:.5f}<br>"
+                "Net dominance: %{customdata[2]:+.1f}<extra></extra>"
             ),
-            marker=dict(size=sizes, color=colors, line=dict(width=1.4, color="#FFFFFF")),
+            marker=dict(size=sizes, color=colors, line=dict(width=1.5, color="#FFFFFF")),
         )
     )
+    x_pad = max((x_vals.max() - x_vals.min()) * 0.12, 25.0)
+    y_pad = max((y_vals.max() - y_vals.min()) * 0.15, 0.005)
     fig.update_layout(
-        title="Network efficiency: PageRank vs Elo (above dashed line = outperforms Elo against strong rivals)",
+        title="Network efficiency: PageRank vs Elo (above dashed line = giant-killers beating top rivals)",
         xaxis_title="Latest Elo rating",
         yaxis_title="NetworkX PageRank (weighted)",
-        height=400,
-        margin=dict(l=20, r=20, t=44, b=20),
+        xaxis=dict(range=[x_vals.min() - x_pad, x_vals.max() + x_pad], gridcolor="rgba(0,0,0,0.06)"),
+        yaxis=dict(range=[max(0.0, y_vals.min() - y_pad), y_vals.max() + y_pad], gridcolor="rgba(0,0,0,0.06)"),
+        height=420,
+        margin=dict(l=20, r=20, t=48, b=20),
         showlegend=True,
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
         plot_bgcolor="rgba(0,0,0,0)",
@@ -548,17 +644,28 @@ def _pagerank_vs_elo_chart(
 
 
 def _live_attack_defense_quadrant(
-    standings_df: pd.DataFrame, home_team: str, away_team: str
+    standings_df: pd.DataFrame,
+    home_team: str,
+    away_team: str,
+    show_all_labels: bool = False,
 ) -> go.Figure:
-    """Dynamic Attack (GF) vs Defense (GA inverted) tactical quadrant from live ESPN PL standings."""
+    """Dynamic Attack (GF) vs Defense (GA inverted) tactical quadrant with clear zones."""
     avg_gf = float(standings_df["gf"].mean())
     avg_ga = float(standings_df["ga"].mean())
+    min_ga, max_ga = float(standings_df["ga"].min()), float(standings_df["ga"].max())
+    min_gf, max_gf = float(standings_df["gf"].min()), float(standings_df["gf"].max())
+    ga_pad = max((max_ga - min_ga) * 0.18, 2.5)
+    gf_pad = max((max_gf - min_gf) * 0.25, 3.8)
+
+    def _is_match_team(t_name: str, target: str) -> bool:
+        tok = target.lower().split()[0]
+        return tok in t_name.lower()
 
     def _zone_color(row: pd.Series) -> str:
-        t = str(row["team"]).lower()
-        if home_team.lower().split()[0] in t:
+        t = str(row["team"])
+        if _is_match_team(t, home_team):
             return "#18181B"
-        if away_team.lower().split()[0] in t:
+        if _is_match_team(t, away_team):
             return "#C8161D"
         rk = int(row["rank"])
         if rk <= 4:
@@ -568,37 +675,79 @@ def _live_attack_defense_quadrant(
         return "#64748B"
 
     colors = [_zone_color(r) for _, r in standings_df.iterrows()]
-    sizes = [12 + float(r["points"]) * 0.65 for _, r in standings_df.iterrows()]
+    sizes = [13 + float(r["points"]) * 0.62 for _, r in standings_df.iterrows()]
+    labels = [
+        str(r["team"])
+        if (
+            show_all_labels
+            or int(r["rank"]) <= 5
+            or int(r["rank"]) >= 18
+            or _is_match_team(str(r["team"]), home_team)
+            or _is_match_team(str(r["team"]), away_team)
+        )
+        else ""
+        for _, r in standings_df.iterrows()
+    ]
 
     fig = go.Figure()
-    fig.add_vline(x=avg_ga, line_dash="dot", line_color="#A8A29E", annotation_text=f"Avg GA ({avg_ga:.1f})")
-    fig.add_hline(y=avg_gf, line_dash="dot", line_color="#A8A29E", annotation_text=f"Avg GF ({avg_gf:.1f})")
+    # Subtle quadrant tints (remember GA axis is reversed: smaller GA is on the right)
+    fig.add_shape(
+        type="rect",
+        x0=avg_ga, x1=min_ga - ga_pad, y0=avg_gf, y1=max_gf + gf_pad,
+        fillcolor="rgba(22,163,74,0.06)", line_width=0, layer="below",
+    )
+    fig.add_shape(
+        type="rect",
+        x0=max_ga + ga_pad, x1=avg_ga, y0=min_gf - gf_pad, y1=avg_gf,
+        fillcolor="rgba(220,38,38,0.06)", line_width=0, layer="below",
+    )
+    fig.add_vline(
+        x=avg_ga, line_dash="dot", line_color="#A8A29E",
+        annotation_text=f"Avg GA ({avg_ga:.1f})", annotation_position="bottom right",
+    )
+    fig.add_hline(
+        y=avg_gf, line_dash="dot", line_color="#A8A29E",
+        annotation_text=f"Avg GF ({avg_gf:.1f})", annotation_position="top left",
+    )
+
+    # Quadrant corner annotations cleanly tucked at outer boundary
+    for qx, qy, qtxt, qcol in [
+        (min_ga - ga_pad * 0.62, max_gf + gf_pad * 0.84, "ELITE (High GF · Low GA)", "#15803D"),
+        (max_ga + ga_pad * 0.62, max_gf + gf_pad * 0.84, "HIGH-TEMPO ATTACK", "#57534E"),
+        (min_ga - ga_pad * 0.62, min_gf - gf_pad * 0.78, "PRAGMATIC / LOW-BLOCK", "#57534E"),
+        (max_ga + ga_pad * 0.62, min_gf - gf_pad * 0.78, "DANGER ZONE", "#B91C1C"),
+    ]:
+        fig.add_annotation(
+            x=qx, y=qy, text=f"<b>{qtxt}</b>", showarrow=False,
+            font=dict(size=10.5, color=qcol),
+        )
 
     fig.add_trace(
         go.Scatter(
             x=standings_df["ga"],
             y=standings_df["gf"],
             mode="markers+text",
-            text=standings_df["team"],
+            text=labels,
             textposition="top center",
-            textfont=dict(size=10),
-            customdata=standings_df[["rank", "points", "record", "gd", "ppg"]],
+            textfont=dict(size=10.5),
+            customdata=standings_df[["team", "rank", "points", "record", "gd", "ppg"]],
             hovertemplate=(
-                "<b>#%{customdata[0]} %{text}</b><br>"
-                "Points: %{customdata[1]} (%{customdata[4]:.2f} PPG)<br>"
-                "Record: %{customdata[2]} · GD: %{customdata[3]}<br>"
+                "<b>#%{customdata[1]} %{customdata[0]}</b><br>"
+                "Points: %{customdata[2]} (%{customdata[5]:.2f} PPG)<br>"
+                "Record: %{customdata[3]} · GD: %{customdata[4]}<br>"
                 "GF: %{y} · GA: %{x}<extra></extra>"
             ),
-            marker=dict(size=sizes, color=colors, line=dict(width=1.4, color="#FFFFFF")),
+            marker=dict(size=sizes, color=colors, line=dict(width=1.5, color="#FFFFFF")),
         )
     )
     fig.update_layout(
         title="Live Premier League tactical map — Attack (GF) vs Defense (GA reversed: right = tighter defense)",
         xaxis_title="Goals conceded (GA) — fewer on the right →",
         yaxis_title="Goals scored (GF) — higher attack ↑",
-        xaxis=dict(autorange="reversed"),
-        height=440,
-        margin=dict(l=20, r=20, t=46, b=20),
+        xaxis=dict(range=[max_ga + ga_pad, max(0.0, min_ga - ga_pad)], gridcolor="rgba(0,0,0,0.06)"),
+        yaxis=dict(range=[max(0.0, min_gf - gf_pad), max_gf + gf_pad], gridcolor="rgba(0,0,0,0.06)"),
+        height=460,
+        margin=dict(l=20, r=20, t=48, b=20),
         showlegend=False,
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
@@ -609,24 +758,38 @@ def _live_attack_defense_quadrant(
 def _leaderboard_rps_chart(
     standings_df: pd.DataFrame, title: str = "Head-to-head mean RPS (lower is better)"
 ) -> go.Figure:
+    """Horizontal zoomed RPS bar chart with Uniform Random & Market reference lines."""
+    df_s = standings_df.sort_values("mean_rps", ascending=False).reset_index(drop=True)
     colors = [
-        "#C8161D" if "agent" in str(p).lower() else ("#18181B" if "ensemble" in str(p).lower() else "#71717A")
-        for p in standings_df["predictor"]
+        "#C8161D" if "agent" in str(p).lower() else ("#18181B" if "ensemble" in str(p).lower() else "#78716C")
+        for p in df_s["predictor"]
     ]
+    min_rps = float(df_s["mean_rps"].min())
+    max_rps = max(float(df_s["mean_rps"].max()), 0.2222)
+
     fig = go.Figure(
         go.Bar(
-            x=standings_df["predictor"],
-            y=standings_df["mean_rps"],
-            text=[f"{v:.4f}" for v in standings_df["mean_rps"]],
+            y=df_s["predictor"],
+            x=df_s["mean_rps"],
+            orientation="h",
+            text=[f"{v:.5f}" for v in df_s["mean_rps"]],
             textposition="outside",
             marker_color=colors,
+            hovertemplate="<b>%{y}</b><br>Mean RPS: %{x:.5f}<extra></extra>",
         )
+    )
+    fig.add_vline(
+        x=0.22222, line_dash="dot", line_color="#A8A29E",
+        annotation_text="Random (0.222)", annotation_position="top left",
     )
     fig.update_layout(
         title=title,
-        yaxis_title="Mean RPS",
+        xaxis_title="Mean Ranked Probability Score (lower = sharper calibration)",
+        xaxis=dict(range=[max(0.0, min_rps - 0.018), max_rps + 0.012], gridcolor="rgba(0,0,0,0.06)"),
+        yaxis=dict(showgrid=False),
         height=340,
-        margin=dict(l=20, r=20, t=42, b=20),
+        bargap=0.32,
+        margin=dict(l=20, r=40, t=48, b=25),
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
     )
@@ -635,25 +798,40 @@ def _leaderboard_rps_chart(
 
 def _cumulative_rps_chart(audit_df: pd.DataFrame) -> go.Figure:
     fig = go.Figure()
+    max_len = 0
     for predictor, grp in audit_df.groupby("predictor"):
         g = grp.sort_values(["match_date", "match_id"]).reset_index(drop=True)
+        max_len = max(max_len, len(g))
         cum_rps = g["rps"].expanding().mean()
-        width = 3.0 if "agent" in str(predictor).lower() or "market" in str(predictor).lower() else 1.6
+        p_str = str(predictor)
+        is_agent = "agent" in p_str.lower()
+        is_mkt = "market" in p_str.lower()
+        color = "#C8161D" if is_agent else ("#18181B" if is_mkt else None)
+        width = 3.2 if is_agent else (2.4 if is_mkt else 1.5)
         fig.add_trace(
             go.Scatter(
                 x=list(range(1, len(g) + 1)),
                 y=cum_rps,
                 mode="lines+markers" if len(g) <= 25 else "lines",
-                name=str(predictor),
-                line=dict(width=width),
+                name=p_str,
+                line=dict(width=width, color=color) if color else dict(width=width),
             )
         )
+    for milestone in (12, 50):
+        if max_len > milestone:
+            fig.add_vline(
+                x=milestone, line_dash="dot", line_color="#A8A29E",
+                annotation_text=f"N={milestone}", annotation_position="top right",
+            )
     fig.update_layout(
-        title="Cumulative mean RPS across settled matches (lower is better)",
+        title="Cumulative mean RPS trajectory across settled matches (lower is better)",
         xaxis_title="Match # (chronological)",
         yaxis_title="Running mean RPS",
-        height=340,
-        margin=dict(l=20, r=20, t=42, b=20),
+        xaxis=dict(gridcolor="rgba(0,0,0,0.06)"),
+        yaxis=dict(gridcolor="rgba(0,0,0,0.06)"),
+        height=395,
+        margin=dict(l=20, r=20, t=44, b=96),
+        legend=dict(orientation="h", yanchor="top", y=-0.30, xanchor="center", x=0.5),
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
     )
@@ -1264,16 +1442,21 @@ elif active_view == "Live PL pulse":
 
         # Attack vs Defense Tactical Map
         with st.container(border=True):
+            show_all_live = st.toggle(
+                "Show all 20 club labels",
+                value=False,
+                key="live_show_all_labels",
+                help="By default shows Top 5, Bottom 3 & selected matchup to keep labels clean; hover any bubble for full stats.",
+            )
             st.plotly_chart(
-                _live_attack_defense_quadrant(df_std, h_cur, a_cur),
+                _live_attack_defense_quadrant(df_std, h_cur, a_cur, show_all_labels=show_all_live),
                 width="stretch",
                 key="live_attack_defense_chart",
                 alt="Scatter plot of live Premier League goals scored versus goals conceded",
             )
             st.caption(
-                "**How to read this tactical map:** Top-right = **Elite** (high scoring + tight defense). "
-                "Top-left = **High-tempo entertainers** (score and concede freely). "
-                "Bottom-right = **Pragmatic/low-block**. Bottom-left = **Relegation danger**. "
+                "**Reading the tactical map:** Top-right = **Elite** (high scoring + tight defense). "
+                "Top-left = **High-tempo entertainers**. Bottom-right = **Pragmatic/low-block**. "
                 f"Bubble size = Points · Black = {h_cur} · Red = {a_cur} · Green = Top-4 · Crimson = Bottom-3."
             )
 
@@ -1419,7 +1602,7 @@ elif active_view == "Temporal graph":
             key="graph_focus_mode",
         ) or "All clubs"
 
-        g_ctrl4, g_ctrl5 = st.columns([1.4, 2.0], vertical_alignment="bottom")
+        g_ctrl4, g_ctrl5, g_ctrl6 = st.columns([1.4, 1.8, 0.9], vertical_alignment="bottom")
         size_metric = g_ctrl4.segmented_control(
             "Node size metric",
             options=["PageRank", "Out-strength", "Net dominance"],
@@ -1434,6 +1617,12 @@ elif active_view == "Temporal graph":
             step=0.2,
             key="graph_min_weight",
         )
+        show_all_graph_labels = g_ctrl6.toggle(
+            "All labels",
+            value=False,
+            key="graph_show_all_labels",
+            help="Show all labels in Kamada-Kawai/Spring (Ranked circle always shows all 20 cleanly around the perimeter).",
+        )
 
     snapshot = _load_graph_snapshot(str(yfoot_srv.DB_PATH), window_days=int(window_days))
     g_fig, pr_table, g_summary = _build_interactive_graph_figure(
@@ -1444,6 +1633,7 @@ elif active_view == "Temporal graph":
         focus_mode=focus_mode,
         size_metric=size_metric,
         min_weight=float(min_weight),
+        show_all_labels=bool(show_all_graph_labels),
     )
 
     # Top Graph KPIs
@@ -1502,7 +1692,9 @@ elif active_view == "Temporal graph":
     # Second chart: PageRank vs Elo Overperformance Scatter
     with st.container(border=True):
         st.plotly_chart(
-            _pagerank_vs_elo_chart(snapshot, h_cur, a_cur),
+            _pagerank_vs_elo_chart(
+                snapshot, h_cur, a_cur, show_all_labels=bool(show_all_graph_labels)
+            ),
             width="stretch",
             key="graph_pr_vs_elo_chart",
             alt="Scatter plot of NetworkX PageRank versus Elo rating across Premier League clubs",
@@ -1695,7 +1887,7 @@ elif active_view == "Arena leaderboard":
         audit_df = pd.DataFrame(board["audit_rows"])
 
         top = standings_df.iloc[0]
-        k1, k2, k3, k4 = st.columns(4)
+        k1, k2, k3, k4 = st.columns([1.65, 0.9, 0.85, 0.85])
         k1.metric("Current #1 (mean RPS ↓)", str(top["predictor"]), border=True, height="stretch")
         k2.metric("Best mean RPS", f"{top['mean_rps']:.5f}", border=True, height="stretch")
         k3.metric("Best accuracy", f"{standings_df['accuracy_pct'].max():.1f}%", border=True, height="stretch")

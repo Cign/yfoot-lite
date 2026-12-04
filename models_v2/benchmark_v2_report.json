@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-04T20:10:26.711588+00:00",
+  "generated_at_utc": "2026-12-04T22:27:45.233485+00:00",
   "dataset_matches": 1140,
   "split_sizes": {
     "train": 684,
@@ -22,8 +22,8 @@
   },
   "temperatures": {
     "base_lgbm": 1.3565,
-    "graph_lgbm": 1.2664,
-    "graph_ensemble": 0.9267
+    "graph_lgbm": 1.3976,
+    "graph_ensemble": 0.8817
   },
   "metrics": {
     "market_devigged": {
@@ -41,18 +41,18 @@
       "accuracy": 0.51579
     },
     "graph_7_lgbm_calibrated": {
-      "rps": 0.21415,
-      "log_loss": 1.04287,
-      "brier": 0.6225,
-      "ece": 0.07409,
-      "accuracy": 0.48421
+      "rps": 0.21426,
+      "log_loss": 1.04172,
+      "brier": 0.6196,
+      "ece": 0.07853,
+      "accuracy": 0.49825
     },
     "graph_7_ensemble_calibrated": {
-      "rps": 0.20991,
-      "log_loss": 1.01651,
-      "brier": 0.60679,
-      "ece": 0.05663,
-      "accuracy": 0.5193
+      "rps": 0.21047,
+      "log_loss": 1.01866,
+      "brier": 0.60698,
+      "ece": 0.06747,
+      "accuracy": 0.50877
     }
   }
 }

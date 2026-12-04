@@ -104,7 +104,8 @@ def enrich_with_graph_features(
         if last_snapshot is None or (current_date - last_snapshot).days >= step_days:
             G = build_match_graph(df, current_date, window_days=window_days)
             if G.number_of_edges() > 0:
-                cached_pr = nx.pagerank(G, weight="weight", alpha=0.85)
+                # Edges point Winner -> Loser; reverse so PageRank flows Loser -> Winner (top teams rank #1)
+                cached_pr = nx.pagerank(G.reverse(), weight="weight", alpha=0.85)
                 cached_out = {n: float(w) for n, w in G.out_degree(weight="weight")}
             else:
                 cached_pr, cached_out = {}, {}
