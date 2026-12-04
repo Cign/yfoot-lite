@@ -1,0 +1,23 @@
+# Core ETL, Graph & ML
+duckdb>=1.1.0
+pandas>=2.2.0
+numpy>=1.26.0
+scipy>=1.13.0
+scikit-learn>=1.5.0
+lightgbm>=4.5.0
+joblib>=1.4.0
+networkx>=3.3
+
+# Visualization (Streamlit Live v2)
+streamlit>=1.40.0
+plotly>=5.24.0
+
+# Agentic AI & FastMCP
+fastmcp>=2.0.0
+pydantic>=2.8.0
+
+# Optional LLM Synthesis
+# google-genai>=0.3.0
+
+# Testing
+pytest>=8.3.0

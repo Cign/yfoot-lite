@@ -1,0 +1,14 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.db
+*.duckdb
+*.duckdb.wal
+models_v2/*.joblib
+*.log
+.pytest_cache/
+.matplotlib_cache/
+.DS_Store

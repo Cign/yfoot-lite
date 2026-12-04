@@ -1,0 +1,1 @@
+"""YFoot Lite package."""

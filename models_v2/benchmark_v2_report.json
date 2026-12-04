@@ -1,0 +1,58 @@
+{
+  "generated_at_utc": "2026-12-04T20:10:26.711588+00:00",
+  "dataset_matches": 1140,
+  "split_sizes": {
+    "train": 684,
+    "calibration": 171,
+    "test": 285
+  },
+  "test_window": "2024-11-02 -> 2025-05-25",
+  "features": {
+    "base": [
+      "elo_difference",
+      "form_3_diff",
+      "form_5_diff",
+      "implied_prob_home",
+      "implied_prob_away"
+    ],
+    "graph": [
+      "graph_pagerank_diff",
+      "graph_strength_diff"
+    ]
+  },
+  "temperatures": {
+    "base_lgbm": 1.3565,
+    "graph_lgbm": 1.2664,
+    "graph_ensemble": 0.9267
+  },
+  "metrics": {
+    "market_devigged": {
+      "rps": 0.20476,
+      "log_loss": 0.98698,
+      "brier": 0.59101,
+      "ece": 0.07308,
+      "accuracy": 0.54737
+    },
+    "base_5_lgbm_calibrated": {
+      "rps": 0.21247,
+      "log_loss": 1.02724,
+      "brier": 0.61346,
+      "ece": 0.03263,
+      "accuracy": 0.51579
+    },
+    "graph_7_lgbm_calibrated": {
+      "rps": 0.21415,
+      "log_loss": 1.04287,
+      "brier": 0.6225,
+      "ece": 0.07409,
+      "accuracy": 0.48421
+    },
+    "graph_7_ensemble_calibrated": {
+      "rps": 0.20991,
+      "log_loss": 1.01651,
+      "brier": 0.60679,
+      "ece": 0.05663,
+      "accuracy": 0.5193
+    }
+  }
+}
