@@ -3,18 +3,19 @@ agents/guardrails.py
 ====================
 Deterministic, zero-latency guardrails for LLM-based sports forecasting agents.
 
-Demonstrates three production safety patterns without relying on a second LLM call:
-  1. `EntitySanitizer`: Cleans noisy context snippets and strips out-of-scope chatter.
-  2. `ConfidenceAnchor`: Prevents LLM probability hallucination by bounding any
-     qualitative shift around the calibrated ML probability simplex.
-  3. `TTLCache`: Thread-safe in-memory TTL cache for repeated tool queries.
+Demonstrates four production safety patterns without relying on a second LLM call:
+  1. `EntitySanitizer`: Cleans noisy context snippets and strips URLs/whitespace.
+  2. `InjurySignalDetector`: Counts verified injury/suspension/doubt keywords per team.
+  3. `ConfidenceAnchor`: Prevents LLM probability hallucination by bounding any
+     qualitative shift around the calibrated ML probability simplex (±8%).
+  4. `TTLCache`: Thread-safe in-memory TTL cache for repeated tool queries.
 """
 
 from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 
 class EntitySanitizer:
@@ -26,13 +27,43 @@ class EntitySanitizer:
     ]
 
     @classmethod
-    def sanitize(cls, team: str, text: str, max_chars: int = 600) -> str:
-        """Strip URLs, collapse whitespace, and keep sentences mentioning the team or match context."""
+    def sanitize(cls, team: str, text: str, max_chars: int = 1600) -> str:
+        """Strip URLs, collapse whitespace, and bound snippet length cleanly."""
         if not text:
             return f"No supplemental context provided for {team}."
         cleaned = cls._NOISE_PATTERNS[0].sub("", text)
         cleaned = cls._NOISE_PATTERNS[1].sub(" ", cleaned).strip()
         return cleaned[:max_chars]
+
+
+class InjurySignalDetector:
+    """Deterministic keyword counter for pre-match injury/suspension signals."""
+
+    _KEYWORDS = (
+        "injured",
+        "injury",
+        "injuries",
+        "ruled out",
+        "doubt",
+        "doubts",
+        "suspended",
+        "suspension",
+        "sidelined",
+        "hamstring",
+        "knee",
+        "ankle",
+        "absent",
+        "blessé",
+        "forfait",
+        "suspendu",
+    )
+
+    @classmethod
+    def score_text(cls, text: str) -> int:
+        if not text:
+            return 0
+        low = text.lower()
+        return sum(low.count(kw) for kw in cls._KEYWORDS)
 
 
 class ConfidenceAnchor:

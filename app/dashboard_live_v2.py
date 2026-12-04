@@ -7,8 +7,8 @@ Connected directly to the FastMCP 3.x server (`mcp_server/server.py`) via
 in-process `fastmcp.Client` (or Streamable HTTP when `YFOOT_MCP_URL` is set).
 
 Tabs:
-  1. AI Agent Studio (SOTA Chat UI + Live MCP Tool Trace + Guardrails)
-  2. Live Agent v2 (1X2 Simplex + Guarded Brief + Recent Form)
+  1. Match Predictor (ML vs Agent) — Team picker, Live PL fixtures, Live Intel, 5-model comparator
+  2. AI Agent Studio (Chat + Live MCP Tool Trace + Guardrails)
   3. Arena Leaderboard (Harness LLM MCP Agent vs Calibrated ML vs Market)
   4. Cohort Insights (12 vs 50 vs 100 Matches — Convergence & Takeaways)
   5. Counterfactual What-If Lab (`@st.fragment`)
@@ -42,6 +42,14 @@ from etl.graph_features import build_match_graph
 from mcp_server import server as yfoot_srv
 
 REPORT_PATH = ROOT_DIR / "models_v2" / "benchmark_v2_report.json"
+
+MODEL_LABELS = {
+    "ai_agent_guarded": "AI Agent (Live Intel + Guardrails)",
+    "ml_ensemble_calibrated": "Graph-7 Ensemble (Calibrated)",
+    "ml_lgbm_calibrated": "LightGBM (Calibrated)",
+    "ml_logreg": "Logistic Regression",
+    "market_devigged": "Elo / Market Prior",
+}
 
 st.set_page_config(
     page_title="YFoot Lite // Live Agent v2",
@@ -82,6 +90,61 @@ def _simplex_chart(probs: dict[str, float], home: str, away: str, title: str = "
         yaxis=dict(range=[0, 100]),
         height=320,
         margin=dict(l=20, r=20, t=36 if title else 24, b=20),
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
+def _multi_model_comparison_chart(
+    all_models: dict[str, dict[str, Any]], home: str, away: str
+) -> go.Figure:
+    order = [
+        "ai_agent_guarded",
+        "ml_ensemble_calibrated",
+        "ml_lgbm_calibrated",
+        "ml_logreg",
+        "market_devigged",
+    ]
+    names = [MODEL_LABELS.get(k, k) for k in order if k in all_models]
+    keys = [k for k in order if k in all_models]
+
+    fig = go.Figure(
+        data=[
+            go.Bar(
+                name=f"{home} Win (1)",
+                x=names,
+                y=[all_models[k]["probabilities"]["home_win"] * 100 for k in keys],
+                text=[f"{all_models[k]['probabilities']['home_win']*100:.1f}%" for k in keys],
+                textposition="outside",
+                marker_color="#18181B",
+            ),
+            go.Bar(
+                name="Draw (X)",
+                x=names,
+                y=[all_models[k]["probabilities"]["draw"] * 100 for k in keys],
+                text=[f"{all_models[k]['probabilities']['draw']*100:.1f}%" for k in keys],
+                textposition="outside",
+                marker_color="#71717A",
+            ),
+            go.Bar(
+                name=f"{away} Win (2)",
+                x=names,
+                y=[all_models[k]["probabilities"]["away_win"] * 100 for k in keys],
+                text=[f"{all_models[k]['probabilities']['away_win']*100:.1f}%" for k in keys],
+                textposition="outside",
+                marker_color="#D71921",
+            ),
+        ]
+    )
+    fig.update_layout(
+        barmode="group",
+        title=f"1X2 Probability Comparison Across All Predictors: {home} vs {away}",
+        yaxis_title="Probability (%)",
+        yaxis=dict(range=[0, 100]),
+        height=370,
+        margin=dict(l=20, r=20, t=44, b=20),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
     )
@@ -237,7 +300,6 @@ def _cumulative_rps_chart(audit_df: pd.DataFrame) -> go.Figure:
 
 
 def _compute_cohort_standings(audit_df: pd.DataFrame, n_matches: int) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Slice the first N chronological settled matches and aggregate predictor metrics."""
     ordered_ids = (
         audit_df[["match_id", "match_date"]]
         .drop_duplicates()
@@ -266,7 +328,6 @@ def _compute_cohort_standings(audit_df: pd.DataFrame, n_matches: int) -> tuple[p
 
 
 def _parse_teams_from_prompt(prompt: str, teams: list[str]) -> tuple[str | None, str | None]:
-    """Match two Premier League teams mentioned in natural-language user prompt."""
     low = prompt.lower()
     aliases = {
         "man city": "Man City",
@@ -307,13 +368,13 @@ def _parse_teams_from_prompt(prompt: str, teams: list[str]) -> tuple[str | None,
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  HEADER & SIDEBAR
+#  HEADER & WAREHOUSE CHECK
 # ──────────────────────────────────────────────────────────────────────────────
 
 st.title("YFoot Lite // Live Agent v2")
 st.caption(
     "Medallion DuckDB ETL · Conservative Temporal Graph Features · "
-    "Calibrated Walk-Forward ML · FastMCP 3.x + Harness LLM Arena"
+    "Calibrated Walk-Forward ML · FastMCP 3.x + Live Intel & Harness Arena"
 )
 
 if not yfoot_srv.DB_PATH.exists() or not yfoot_srv.BUNDLE_PATH.exists():
@@ -326,50 +387,29 @@ if not yfoot_srv.DB_PATH.exists() or not yfoot_srv.BUNDLE_PATH.exists():
 teams_info = _call_mcp("yfoot_list_teams")
 teams = teams_info["teams"]
 
+if "sel_home" not in st.session_state:
+    st.session_state["sel_home"] = "Arsenal" if "Arsenal" in teams else teams[0]
+if "sel_away" not in st.session_state:
+    st.session_state["sel_away"] = "Chelsea" if "Chelsea" in teams else (teams[1] if len(teams) > 1 else teams[0])
+
 with st.sidebar:
-    st.header("Fixture Selector")
-    home_team = st.selectbox("Home Team", teams, index=0)
-    away_default = 1 if len(teams) > 1 else 0
-    away_team = st.selectbox("Away Team", teams, index=away_default)
-    context_note = st.text_area(
-        "Optional Pre-Match Context (Guarded)",
-        placeholder="e.g., Home team resting key midfielder after midweek European fixture.",
-        height=85,
-    )
-    log_btn = st.button("Log Forecast to Eval Ledger", use_container_width=True)
-    fetch_intel_btn = st.button("Fetch Live Web Intel (MCP)", use_container_width=True)
-    st.divider()
-    st.caption(f"Warehouse: `{teams_info['warehouse_matches']:,}` PL matches · `{teams_info['count']}` teams")
+    st.header("Pipeline Status")
+    st.metric("Warehouse Matches", f"{teams_info['warehouse_matches']:,}")
+    st.metric("Canonical Teams", f"{teams_info['count']}")
     st.caption("MCP Transport: `FastMCP in-process` (or `YFOOT_MCP_URL`)")
-
-if home_team == away_team:
-    st.info("Select two distinct teams in the sidebar to run a match analysis.")
-    st.stop()
-
-live_intel_blob = ""
-if fetch_intel_btn:
-    with st.spinner("Fetching & sanitizing live team intel via MCP..."):
-        intel_res = _call_mcp("yfoot_fetch_live_intel", {"home_team": home_team, "away_team": away_team})
-        live_intel_blob = intel_res.get("sanitized_intel", "")
-        st.session_state["last_live_intel"] = intel_res
-
-effective_context = context_note or live_intel_blob
-
-analysis = asyncio.run(
-    analyze_fixture(home_team, away_team, context_note=effective_context, log_to_ledger=log_btn)
-)
-pred = analysis["prediction"]
-probs = pred["probabilities"]
-feats = pred["features_used"]
-
-if log_btn:
-    st.toast(f"Logged {home_team} vs {away_team} to DuckDB Eval Ledger.")
+    st.divider()
+    st.markdown(
+        "**Live Data Sources (Zero-Key):**\n"
+        "- Google News RSS (Injuries/Lineups)\n"
+        "- ESPN PL Standings & Scoreboard\n"
+        "- Optional Tavily / Gemini via `.env`"
+    )
 
 board = _call_mcp("yfoot_leaderboard")
 
 (
+    tab_predictor,
     tab_studio,
-    tab_live,
     tab_arena,
     tab_cohorts,
     tab_whatif,
@@ -377,8 +417,8 @@ board = _call_mcp("yfoot_leaderboard")
     tab_proof,
 ) = st.tabs(
     [
+        "Match Predictor (ML vs Agent)",
         "AI Agent Studio",
-        "Live Match Brief",
         "Arena Leaderboard",
         "Cohort Insights (12/50/100)",
         "What-If Lab",
@@ -388,13 +428,174 @@ board = _call_mcp("yfoot_leaderboard")
 )
 
 # ──────────────────────────────────────────────────────────────────────────────
-#  TAB 1: SOTA AI AGENT STUDIO (CHAT + LIVE MCP TOOL TRACE)
+#  TAB 1: MATCH PREDICTOR & MULTI-MODEL COMPARATOR
+# ──────────────────────────────────────────────────────────────────────────────
+with tab_predictor:
+    st.subheader("Interactive Match Predictor — Compare ML Models, Market & Live AI Agent")
+
+    # Optional quick-load of live upcoming PL fixtures from ESPN
+    live_sb = _call_mcp("yfoot_live_fixtures")
+    pl_live = [f for f in live_sb.get("fixtures", []) if f.get("in_warehouse")]
+    if pl_live:
+        fixture_labels = ["Custom Matchup (pick teams below)"] + [
+            f"{f['date']} · {f['home_team']} vs {f['away_team']} ({f['status'].replace('STATUS_', '')})"
+            for f in pl_live
+        ]
+        chosen_live = st.selectbox(
+            "Quick-Load Live Premier League Matchday Fixture (ESPN Live)",
+            fixture_labels,
+            index=0,
+            key="live_fixture_picker",
+        )
+        if chosen_live != fixture_labels[0]:
+            idx_live = fixture_labels.index(chosen_live) - 1
+            st.session_state["sel_home"] = pl_live[idx_live]["home_team"]
+            st.session_state["sel_away"] = pl_live[idx_live]["away_team"]
+
+    c_sel1, c_sel2, c_sel3 = st.columns([1.2, 1.2, 1.0])
+    home_team = c_sel1.selectbox(
+        "Home Team",
+        teams,
+        index=teams.index(st.session_state["sel_home"]) if st.session_state["sel_home"] in teams else 0,
+        key="main_home_select",
+    )
+    away_team = c_sel2.selectbox(
+        "Away Team",
+        teams,
+        index=teams.index(st.session_state["sel_away"]) if st.session_state["sel_away"] in teams else 1,
+        key="main_away_select",
+    )
+    st.session_state["sel_home"] = home_team
+    st.session_state["sel_away"] = away_team
+
+    fetch_live_toggle = c_sel3.checkbox("Fetch Live Web Intel & PL Table", value=True, key="main_live_toggle")
+    context_note = st.text_input(
+        "Optional Pre-Match Context (Guarded by EntitySanitizer & ±8% ConfidenceAnchor)",
+        placeholder="e.g., Home team missing starting striker; midweek Champions League travel.",
+        key="main_context_input",
+    )
+
+    b1, b2, _ = st.columns([1.2, 1.2, 2.0])
+    run_btn = b1.button("Run Prediction (ML + AI Agent)", type="primary", use_container_width=True, key="run_pred_btn")
+    log_all_btn = b2.button("Log All 5 Predictors to Ledger", use_container_width=True, key="log_all_btn")
+
+    if home_team == away_team:
+        st.warning("Please select two different teams to run predictions.")
+        st.stop()
+
+    analysis = asyncio.run(
+        analyze_fixture(
+            home_team,
+            away_team,
+            context_note=context_note,
+            log_to_ledger=log_all_btn,
+            fetch_live=fetch_live_toggle,
+        )
+    )
+    if log_all_btn:
+        st.toast(f"Logged all 5 predictor forecasts for {home_team} vs {away_team} to Eval Ledger.")
+
+    pred = analysis["prediction"]
+    all_models = analysis["all_models"]
+    feats = pred["features_used"]
+    live_intel = analysis["live_intel"]
+
+    # Top KPI cards comparing AI Agent vs Ensemble vs LightGBM vs Market
+    k1, k2, k3, k4, k5 = st.columns(5)
+    for col, key_m, short_lbl in [
+        (k1, "ai_agent_guarded", "AI Agent (Guarded)"),
+        (k2, "ml_ensemble_calibrated", "Graph-7 Ensemble"),
+        (k3, "ml_lgbm_calibrated", "LightGBM"),
+        (k4, "ml_logreg", "Logistic Regression"),
+        (k5, "market_devigged", "Elo / Market Prior"),
+    ]:
+        m_res = all_models[key_m]
+        verdict_txt = m_res["predicted_outcome"].replace("_", " ").title()
+        col.metric(short_lbl, verdict_txt, f"{m_res['confidence']*100:.1f}% conf")
+
+    # Side-by-side grouped chart across all 5 predictors
+    st.plotly_chart(
+        _multi_model_comparison_chart(all_models, home_team, away_team),
+        use_container_width=True,
+        key="multi_model_comp_chart",
+    )
+
+    # Full comparison table + Live Intel & Analyst Brief
+    col_tbl, col_intel = st.columns([1.15, 1.0])
+    with col_tbl:
+        st.markdown("#### Side-by-Side Predictor Table")
+        ens_h = all_models["ml_ensemble_calibrated"]["probabilities"]["home_win"]
+        rows = []
+        for k in ["ai_agent_guarded", "ml_ensemble_calibrated", "ml_lgbm_calibrated", "ml_logreg", "market_devigged"]:
+            m = all_models[k]
+            p = m["probabilities"]
+            rows.append(
+                {
+                    "Predictor": MODEL_LABELS.get(k, k),
+                    f"{home_team} (1) %": round(p["home_win"] * 100, 1),
+                    "Draw (X) %": round(p["draw"] * 100, 1),
+                    f"{away_team} (2) %": round(p["away_win"] * 100, 1),
+                    "Verdict": m["predicted_outcome"].replace("_", " ").title(),
+                    "Confidence %": round(m["confidence"] * 100, 1),
+                    "Δ Home vs Ens": f"{(p['home_win'] - ens_h)*100:+.1f}%",
+                }
+            )
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+        st.markdown("#### Pre-Match Quantitative Feature Drivers")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Elo Diff (H-A)": feats["elo_difference"],
+                        "Form 3 Diff": feats["form_3_diff"],
+                        "Form 5 Diff": feats["form_5_diff"],
+                        "PageRank Diff": feats["graph_pagerank_diff"],
+                        "Graph Strength Diff": feats["graph_strength_diff"],
+                    }
+                ]
+            ),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+    with col_intel:
+        st.markdown("#### AI Agent Synthesis & Live Web Intel")
+        st.markdown(analysis["analyst_brief"])
+        st.caption(
+            f"Backend: `{analysis['synthesis_backend']}` · "
+            f"Live Source: `{live_intel.get('source', 'offline')}` · "
+            f"Confidence Anchor Triggered: `{analysis['guardrails']['guardrail_triggered']}`"
+        )
+
+        stds = live_intel.get("live_standings") or {}
+        if stds.get("home") or stds.get("away"):
+            std_rows = [x for x in [stds.get("home"), stds.get("away")] if x]
+            st.markdown("**Live Premier League Table (ESPN)**")
+            st.dataframe(pd.DataFrame(std_rows), hide_index=True, use_container_width=True)
+
+        headlines = live_intel.get("headlines") or []
+        if headlines:
+            with st.expander(f"Live Headlines Fetched ({len(headlines)} snippets)", expanded=True):
+                for h in headlines:
+                    st.markdown(f"- **[{h.get('origin', 'Web')} · {h.get('published', '')}]** {h.get('title', '')}")
+
+    h_col, a_col = st.columns(2)
+    with h_col:
+        st.markdown(f"**{home_team} — Last 5 Warehouse Matches**")
+        st.dataframe(pd.DataFrame(analysis["home_history"]["recent_matches"]), hide_index=True, use_container_width=True)
+    with a_col:
+        st.markdown(f"**{away_team} — Last 5 Warehouse Matches**")
+        st.dataframe(pd.DataFrame(analysis["away_history"]["recent_matches"]), hide_index=True, use_container_width=True)
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  TAB 2: AI AGENT STUDIO (CHAT + LIVE MCP TOOL TRACE)
 # ──────────────────────────────────────────────────────────────────────────────
 with tab_studio:
-    st.subheader("YFoot AI Agent Studio — MCP Tool-Calling & Guardrail Trace")
+    st.subheader("YFoot AI Agent Studio — Conversational MCP Tool-Calling & Guardrail Trace")
     st.caption(
-        "Ask about any Premier League fixture or the Arena Leaderboard. Every answer executes "
-        "live FastMCP tool calls (`yfoot_predict_match`, `yfoot_team_history`, `yfoot_fetch_live_intel`, "
+        "Ask about any Premier League fixture or the Arena Leaderboard. Every response runs live "
+        "FastMCP tools (`yfoot_predict_match`, `yfoot_team_history`, `yfoot_fetch_live_intel`, "
         "`yfoot_leaderboard`) with transparent step-by-step trace and deterministic ±8% guardrails."
     )
 
@@ -404,13 +605,12 @@ with tab_studio:
                 "role": "assistant",
                 "content": (
                     "Welcome to **YFoot AI Agent Studio**. Ask me to analyze any Premier League fixture "
-                    "(e.g., *\"Analyze Arsenal vs Liverpool\"* or *\"Predict Man City vs Chelsea\"*), "
+                    "(e.g., *\"Analyze Arsenal vs Chelsea\"* or *\"Predict Man City vs Liverpool\"*), "
                     "or ask *\"Who leads the 100-match Arena leaderboard?\"*."
                 ),
             }
         ]
 
-    # Quick-action prompt chips
     q1, q2, q3 = st.columns(3)
     quick_prompt = None
     if q1.button(f"Analyze {home_team} vs {away_team}", use_container_width=True, key="qp_selected"):
@@ -423,19 +623,14 @@ with tab_studio:
     for idx_m, msg in enumerate(st.session_state["agent_messages"]):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
-            if "probs" in msg:
+            if "all_models" in msg:
                 st.plotly_chart(
-                    _simplex_chart(
-                        msg["probs"],
-                        msg["home"],
-                        msg["away"],
-                        title=f"{msg['home']} vs {msg['away']} — Agent Calibrated Simplex",
-                    ),
+                    _multi_model_comparison_chart(msg["all_models"], msg["home"], msg["away"]),
                     use_container_width=True,
-                    key=f"chat_simplex_{idx_m}",
+                    key=f"chat_comp_{idx_m}",
                 )
 
-    user_prompt = st.chat_input("Ask YFoot Agent (e.g., 'Analyze Man City vs Tottenham')...")
+    user_prompt = st.chat_input("Ask YFoot Agent (e.g., 'Analyze Arsenal vs Chelsea')...")
     active_prompt = quick_prompt or user_prompt
 
     if active_prompt:
@@ -478,15 +673,9 @@ with tab_studio:
                 with st.status(f"Executing Live v2 MCP Pipeline for {h_use} vs {a_use}...", expanded=True) as status:
                     st.write(f"1. `yfoot_predict_match(home_team='{h_use}', away_team='{a_use}')`")
                     st.write(f"2. `yfoot_team_history` for **{h_use}** & **{a_use}**")
-                    st.write("3. `yfoot_fetch_live_intel` + `EntitySanitizer` guardrail")
-                    intel_chat = _call_mcp("yfoot_fetch_live_intel", {"home_team": h_use, "away_team": a_use})
+                    st.write("3. `yfoot_fetch_live_intel` (Google News RSS + ESPN Live PL + `EntitySanitizer`)")
                     res_chat = asyncio.run(
-                        analyze_fixture(
-                            h_use,
-                            a_use,
-                            context_note=intel_chat.get("sanitized_intel", ""),
-                            log_to_ledger=False,
-                        )
+                        analyze_fixture(h_use, a_use, context_note="", log_to_ledger=False, fetch_live=True)
                     )
                     st.write(
                         f"4. `ConfidenceAnchor` guardrail triggered: `{res_chat['guardrails']['guardrail_triggered']}` "
@@ -494,34 +683,30 @@ with tab_studio:
                     )
                     status.update(label="MCP Tool Trace & Guardrails Complete", state="complete", expanded=False)
 
-                chat_probs = res_chat["prediction"]["probabilities"]
                 reply = (
                     f"### {h_use} vs {a_use}\n"
                     f"{res_chat['analyst_brief']}\n\n"
-                    f"*Live Intel Source: `{intel_chat['source']}` · Synthesis: `{res_chat['synthesis_backend']}`*"
+                    f"*Live Intel Source: `{res_chat['live_intel'].get('source', 'local')}` · "
+                    f"Synthesis: `{res_chat['synthesis_backend']}`*"
                 )
                 st.markdown(reply)
                 msg_idx = len(st.session_state["agent_messages"])
                 st.plotly_chart(
-                    _simplex_chart(chat_probs, h_use, a_use, title=f"{h_use} vs {a_use} — Agent Calibrated Simplex"),
+                    _multi_model_comparison_chart(res_chat["all_models"], h_use, a_use),
                     use_container_width=True,
-                    key=f"chat_simplex_{msg_idx}",
+                    key=f"chat_comp_{msg_idx}",
                 )
                 st.session_state["agent_messages"].append(
                     {
                         "role": "assistant",
                         "content": reply,
-                        "probs": chat_probs,
+                        "all_models": res_chat["all_models"],
                         "home": h_use,
                         "away": a_use,
                     }
                 )
 
     with st.expander("Connect External Harness LLMs (Antigravity / Claude Desktop / Cursor) via MCP", expanded=False):
-        st.markdown(
-            "Any MCP-compatible agent harness can drive this exact server and write directly to the shared "
-            "DuckDB Arena Leaderboard using the `yfoot_sota_blind_arena` prompt:"
-        )
         st.code(
             json.dumps(
                 {
@@ -537,43 +722,6 @@ with tab_studio:
             ),
             language="json",
         )
-
-# ──────────────────────────────────────────────────────────────────────────────
-#  TAB 2: LIVE MATCH BRIEF
-# ──────────────────────────────────────────────────────────────────────────────
-with tab_live:
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Home Win (1)", f"{probs['home_win']*100:.1f}%")
-    c2.metric("Draw (X)", f"{probs['draw']*100:.1f}%")
-    c3.metric("Away Win (2)", f"{probs['away_win']*100:.1f}%")
-    c4.metric("Elo Diff (H - A)", f"{feats['elo_difference']:+.1f}")
-
-    left, right = st.columns([1.2, 1.0])
-    with left:
-        st.plotly_chart(
-            _simplex_chart(probs, home_team, away_team, title="Calibrated 1X2 Probability Simplex"),
-            use_container_width=True,
-            key="live_simplex_chart",
-        )
-    with right:
-        st.subheader("Guarded Agent Synthesis")
-        st.markdown(analysis["analyst_brief"])
-        st.caption(
-            f"Backend: `{analysis['synthesis_backend']}` · "
-            f"Confidence Anchor Triggered: `{analysis['guardrails']['guardrail_triggered']}`"
-        )
-        if "last_live_intel" in st.session_state:
-            intel = st.session_state["last_live_intel"]
-            with st.expander(f"Latest Live Intel ({intel['source']})", expanded=False):
-                st.write(intel["sanitized_intel"])
-
-    h_col, a_col = st.columns(2)
-    with h_col:
-        st.markdown(f"**{home_team} — Last 5 Matches**")
-        st.dataframe(pd.DataFrame(analysis["home_history"]["recent_matches"]), hide_index=True, use_container_width=True)
-    with a_col:
-        st.markdown(f"**{away_team} — Last 5 Matches**")
-        st.dataframe(pd.DataFrame(analysis["away_history"]["recent_matches"]), hide_index=True, use_container_width=True)
 
 # ──────────────────────────────────────────────────────────────────────────────
 #  TAB 3: ARENA LEADERBOARD
@@ -684,7 +832,6 @@ with tab_cohorts:
             key="cohort_selector",
         )
 
-        # Build convergence comparison across all available cohorts
         conv_rows = []
         for n in cohorts:
             c_df, _ = _compute_cohort_standings(full_audit, n)
@@ -755,7 +902,6 @@ with tab_cohorts:
             use_container_width=True,
         )
 
-        # Pedagogical insights box computed dynamically
         ag_sub = sel_sub[sel_sub["predictor"] == "antigravity-mcp-agent"]
         mk_sub = sel_sub[sel_sub["predictor"] == "market_devigged"]
         if not ag_sub.empty and not mk_sub.empty:
@@ -776,7 +922,7 @@ with tab_cohorts:
 #  TAB 5: COUNTERFACTUAL WHAT-IF LAB
 # ──────────────────────────────────────────────────────────────────────────────
 with tab_whatif:
-    st.subheader("Interactive Counterfactual What-If Lab")
+    st.subheader(f"Interactive Counterfactual What-If Lab — {home_team} vs {away_team}")
     st.caption("Perturb Elo, recent form, or PageRank differential to inspect calibrated probability sensitivity in real time.")
 
     @st.fragment
@@ -867,4 +1013,4 @@ with tab_proof:
     if summary["recent"]:
         st.dataframe(pd.DataFrame(summary["recent"]), hide_index=True, use_container_width=True)
     else:
-        st.info("No forecasts logged yet. Click **Log Forecast to Eval Ledger** in the sidebar.")
+        st.info("No forecasts logged yet. Click **Log All 5 Predictors to Ledger** in the Match Predictor tab.")

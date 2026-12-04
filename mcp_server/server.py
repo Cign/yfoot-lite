@@ -26,9 +26,13 @@ Exposes:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import math
 import os
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -37,9 +41,10 @@ import duckdb
 import joblib
 import numpy as np
 import pandas as pd
+from dotenv import load_dotenv
 from fastmcp import FastMCP
 
-from agents.guardrails import EntitySanitizer, TTLCache
+from agents.guardrails import EntitySanitizer, InjurySignalDetector, TTLCache
 from ml.modeling_v2 import (
     ALL_FEATURES,
     BASE_FEATURES,
@@ -50,6 +55,7 @@ from ml.modeling_v2 import (
 )
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env", override=False)
 DB_PATH = Path(os.getenv("YFOOT_DB_PATH", str(ROOT_DIR / "yfoot_lite.duckdb")))
 LEDGER_PATH = Path(os.getenv("YFOOT_LEDGER_PATH", str(ROOT_DIR / "yfoot_eval_ledger.duckdb")))
 BUNDLE_PATH = Path(
@@ -448,24 +454,30 @@ def yfoot_get_blind_fixtures(limit: int = 12, offset: int = 0) -> dict[str, Any]
                 graph_strength_diff
             FROM mart_match_features
             WHERE CAST(date_dt AS DATE) >= DATE '2024-11-01'
+              AND elo_difference IS NOT NULL
+              AND implied_prob_home IS NOT NULL
+              AND implied_prob_away IS NOT NULL
             ORDER BY date_dt ASC, match_id ASC
             LIMIT ? OFFSET ?
             """,
-            [max(1, min(int(limit), 30)), max(0, int(offset))],
+            [max(1, min(int(limit), 100)), max(0, int(offset))],
         ).fetchall()
+
+        def _sf(val: Any, default: float = 0.0) -> float:
+            return default if val is None or (isinstance(val, float) and math.isnan(val)) else float(val)
 
         fixtures = []
         for r in rows:
             match_id, dt_s, h_name, a_name = str(r[0]), str(r[1])[:10], r[2], r[3]
             features = {
-                "elo_difference": round(float(r[6]), 2),
-                "form_3_diff": round(float(r[7]), 3),
-                "form_5_diff": round(float(r[8]), 3),
-                "implied_prob_home": round(float(r[9]), 4),
-                "implied_prob_draw": round(float(r[10]), 4),
-                "implied_prob_away": round(float(r[11]), 4),
-                "graph_pagerank_diff": round(float(r[14]), 5),
-                "graph_strength_diff": round(float(r[15]), 3),
+                "elo_difference": round(_sf(r[6]), 2),
+                "form_3_diff": round(_sf(r[7]), 3),
+                "form_5_diff": round(_sf(r[8]), 3),
+                "implied_prob_home": round(_sf(r[9], 0.40), 4),
+                "implied_prob_draw": round(_sf(r[10], 0.25), 4),
+                "implied_prob_away": round(_sf(r[11], 0.35), 4),
+                "graph_pagerank_diff": round(_sf(r[14]), 5),
+                "graph_strength_diff": round(_sf(r[15]), 3),
             }
             fixtures.append(
                 {
@@ -473,8 +485,8 @@ def yfoot_get_blind_fixtures(limit: int = 12, offset: int = 0) -> dict[str, Any]
                     "match_date": dt_s,
                     "home_team": h_name,
                     "away_team": a_name,
-                    "home_elo": round(float(r[4]), 1),
-                    "away_elo": round(float(r[5]), 1),
+                    "home_elo": round(_sf(r[4], 1700.0), 1),
+                    "away_elo": round(_sf(r[5], 1700.0), 1),
                     "prematch_features": features,
                     "home_last_5_prematch": _recent_matches_before(con, h_name, dt_s, 5),
                     "away_last_5_prematch": _recent_matches_before(con, a_name, dt_s, 5),
@@ -554,60 +566,270 @@ def yfoot_predict_match_models(
     }
 
 
+def _http_get_bytes(url: str, timeout: float = 7.0) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "YFootLite/2.0 (Sports Analytics MCP)"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _team_alias_tokens(team: str) -> list[str]:
+    base = team.lower().replace(" fc", "").replace("& hove albion", "").replace("hotspur", "").strip()
+    aliases = {
+        "man city": ["manchester city", "man city"],
+        "manchester united": ["manchester united", "man utd"],
+        "tottenham": ["tottenham", "spurs"],
+        "wolverhampton wanderers": ["wolverhampton", "wolves"],
+        "nottingham forest": ["nottingham forest", "forest"],
+        "west ham united": ["west ham"],
+        "newcastle united": ["newcastle"],
+        "brighton": ["brighton"],
+        "afc bournemouth": ["bournemouth"],
+        "leicester city": ["leicester"],
+        "ipswich": ["ipswich"],
+        "fulham": ["fulham"],
+    }
+    for k, vals in aliases.items():
+        if k in base:
+            return vals
+    return [base]
+
+
+def _fetch_espn_standings() -> dict[str, dict[str, Any]]:
+    cached = _CACHE.get("espn_pl_standings")
+    if cached is not None:
+        return cached
+    try:
+        raw = json.loads(
+            _http_get_bytes("https://site.api.espn.com/apis/v2/sports/soccer/eng.1/standings", timeout=6.0)
+        )
+        entries = raw.get("children", [{}])[0].get("standings", {}).get("entries", [])
+        table: dict[str, dict[str, Any]] = {}
+        for e in entries:
+            name = e.get("team", {}).get("displayName", "")
+            stats = {s["name"]: s.get("displayValue", s.get("value", "")) for s in e.get("stats", [])}
+            table[name.lower()] = {
+                "team": name,
+                "rank": int(float(stats.get("rank", 0) or 0)),
+                "played": int(float(stats.get("gamesPlayed", 0) or 0)),
+                "points": int(float(stats.get("points", 0) or 0)),
+                "record": str(stats.get("overall", "")),
+                "gd": str(stats.get("pointDifferential", "0")),
+            }
+        _CACHE.set("espn_pl_standings", table, ttl=300.0)
+        return table
+    except Exception:
+        return {}
+
+
+def _match_standing(team: str, standings: dict[str, dict[str, Any]]) -> Optional[dict[str, Any]]:
+    tokens = _team_alias_tokens(team)
+    for k, val in standings.items():
+        if any(tok in k for tok in tokens):
+            return val
+    return None
+
+
+@mcp.tool()
+def yfoot_live_fixtures() -> dict[str, Any]:
+    """
+    Fetch upcoming / live Premier League fixtures from ESPN's public scoreboard API
+    and map teams to canonical YFoot warehouse names when available.
+    """
+    cached = _CACHE.get("espn_pl_scoreboard")
+    if cached is not None:
+        return cached
+    con = _connect_warehouse()
+    try:
+        wh_teams = [r[0] for r in con.execute("SELECT team_name FROM dim_team ORDER BY team_name").fetchall()]
+    finally:
+        con.close()
+
+    def _map_name(espn_name: str) -> Optional[str]:
+        tokens = _team_alias_tokens(espn_name)
+        for wt in wh_teams:
+            wt_low = wt.lower()
+            if wt_low == espn_name.lower() or any(tok in wt_low for tok in tokens):
+                return wt
+        return None
+
+    fixtures: list[dict[str, Any]] = []
+    try:
+        data = json.loads(
+            _http_get_bytes("https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard", timeout=6.0)
+        )
+        for ev in data.get("events", []):
+            comp = ev.get("competitions", [{}])[0]
+            comps = comp.get("competitors", [])
+            home_c = next((c for c in comps if c.get("homeAway") == "home"), None)
+            away_c = next((c for c in comps if c.get("homeAway") == "away"), None)
+            if not home_c or not away_c:
+                continue
+            h_raw = home_c.get("team", {}).get("displayName", "")
+            a_raw = away_c.get("team", {}).get("displayName", "")
+            h_canon = _map_name(h_raw)
+            a_canon = _map_name(a_raw)
+            status_name = ev.get("status", {}).get("type", {}).get("name", "")
+            fixtures.append(
+                {
+                    "date": str(ev.get("date", ""))[:10],
+                    "home_espn": h_raw,
+                    "away_espn": a_raw,
+                    "home_team": h_canon,
+                    "away_team": a_canon,
+                    "in_warehouse": bool(h_canon and a_canon),
+                    "status": status_name,
+                    "home_score": home_c.get("score"),
+                    "away_score": away_c.get("score"),
+                }
+            )
+    except Exception:
+        pass
+
+    res = {"count": len(fixtures), "fixtures": fixtures}
+    _CACHE.set("espn_pl_scoreboard", res, ttl=180.0)
+    return res
+
+
 @mcp.tool()
 def yfoot_fetch_live_intel(home_team: str, away_team: str) -> dict[str, Any]:
     """
-    Fetch latest live pre-match team news & injury context via Tavily (if TAVILY_API_KEY
-    is set) or DuckDuckGo, then sanitize snippets through deterministic EntitySanitizer.
+    Fetch latest live pre-match team news, injury headlines, and live Premier League
+    standings via Tavily (if configured), Google News RSS, and ESPN public APIs
+    (zero API keys required), then sanitize via deterministic guardrails.
     """
-    query = f"{home_team} vs {away_team} Premier League injury news lineup preview"
-    snippets: list[str] = []
-    source = "offline-fallback"
+    cache_key = f"intel:{home_team}:{away_team}"
+    cached = _CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
+    query = f"{home_team} vs {away_team} Premier League injury lineup preview"
+    headlines: list[dict[str, str]] = []
+    sources_used: list[str] = []
+
+    # 1. Optional Tavily Search (when TAVILY_API_KEY is set in .env)
     tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
     if tavily_key:
         try:
-            import httpx
-
-            resp = httpx.post(
+            payload = json.dumps(
+                {"api_key": tavily_key, "query": query, "max_results": 4, "search_depth": "basic"}
+            ).encode("utf-8")
+            req = urllib.request.Request(
                 "https://api.tavily.com/search",
-                json={"api_key": tavily_key, "query": query, "max_results": 4, "search_depth": "basic"},
-                timeout=8.0,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
             )
-            if resp.status_code == 200:
-                for item in resp.json().get("results", []):
-                    title = item.get("title", "")
-                    content = item.get("content", "")[:240]
-                    snippets.append(f"{title}: {content}")
-                source = "tavily-live"
+            with urllib.request.urlopen(req, timeout=7.0) as resp:
+                tdata = json.loads(resp.read())
+            for item in tdata.get("results", []):
+                headlines.append(
+                    {
+                        "title": str(item.get("title", "")),
+                        "summary": str(item.get("content", ""))[:220],
+                        "published": "live-web",
+                        "origin": "Tavily",
+                    }
+                )
+            if headlines:
+                sources_used.append("tavily")
         except Exception:
             pass
 
-    if not snippets:
-        try:
-            from duckduckgo_search import DDGS  # type: ignore
+    # 2. Zero-key Live Google News RSS (Injuries, Suspensions, Lineups)
+    try:
+        rss_url = (
+            "https://news.google.com/rss/search?"
+            f"q={urllib.parse.quote(query)}&hl=en-GB&gl=GB&ceid=GB:en"
+        )
+        root = ET.fromstring(_http_get_bytes(rss_url, timeout=7.0))
+        g_added = 0
+        for item in root.findall(".//item")[:5]:
+            title = html.unescape(item.findtext("title") or "").strip()
+            pub = (item.findtext("pubDate") or "").strip()[:16]
+            if title:
+                headlines.append(
+                    {
+                        "title": title,
+                        "summary": "",
+                        "published": pub,
+                        "origin": "Google News RSS",
+                    }
+                )
+                g_added += 1
+        if g_added:
+            sources_used.append("google-news-rss")
+    except Exception:
+        pass
 
-            with DDGS() as ddgs:
-                for r in ddgs.text(query, max_results=4):
-                    snippets.append(f"{r.get('title', '')}: {r.get('body', '')[:240]}")
-            if snippets:
-                source = "duckduckgo-live"
-        except Exception:
-            pass
+    # 3. Zero-key ESPN Premier League News (team-filtered)
+    try:
+        espn_news = json.loads(
+            _http_get_bytes("https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/news?limit=15", timeout=6.0)
+        )
+        h_toks = _team_alias_tokens(home_team)
+        a_toks = _team_alias_tokens(away_team)
+        e_added = 0
+        for art in espn_news.get("articles", []):
+            hl = str(art.get("headline", ""))
+            desc = str(art.get("description", ""))
+            blob = f"{hl} {desc}".lower()
+            if any(t in blob for t in h_toks + a_toks):
+                headlines.append(
+                    {
+                        "title": hl,
+                        "summary": desc[:200],
+                        "published": str(art.get("published", ""))[:10],
+                        "origin": "ESPN PL",
+                    }
+                )
+                e_added += 1
+                if e_added >= 3:
+                    break
+        if e_added:
+            sources_used.append("espn-news")
+    except Exception:
+        pass
 
-    raw_blob = "\n".join(snippets) if snippets else (
-        f"No live web snippets available (offline mode). Rely on calibrated Elo, form, and temporal graph signals for {home_team} vs {away_team}."
+    # 4. Zero-key ESPN Live Premier League Standings
+    standings_table = _fetch_espn_standings()
+    h_std = _match_standing(home_team, standings_table)
+    a_std = _match_standing(away_team, standings_table)
+    if h_std or a_std:
+        sources_used.append("espn-standings")
+
+    lines = []
+    if h_std:
+        lines.append(
+            f"[Live PL Table] {h_std['team']}: #{h_std['rank']} ({h_std['points']} pts, {h_std['record']}, GD {h_std['gd']})"
+        )
+    if a_std:
+        lines.append(
+            f"[Live PL Table] {a_std['team']}: #{a_std['rank']} ({a_std['points']} pts, {a_std['record']}, GD {a_std['gd']})"
+        )
+    for h in headlines[:6]:
+        pub_tag = f" ({h['published']})" if h.get("published") else ""
+        detail = f" — {h['summary']}" if h.get("summary") else ""
+        lines.append(f"[{h['origin']}{pub_tag}] {h['title']}{detail}")
+
+    raw_blob = "\n".join(lines) if lines else (
+        f"No live web snippets reachable right now. Rely on calibrated Elo, form, and temporal graph signals for {home_team} vs {away_team}."
     )
     sanitized = EntitySanitizer.sanitize(home_team, raw_blob)
     sanitized = EntitySanitizer.sanitize(away_team, sanitized)
+    injury_signals = InjurySignalDetector.score_text(sanitized)
 
-    return {
+    res = {
         "match": f"{home_team} vs {away_team}",
         "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
-        "source": source,
-        "snippet_count": len(snippets),
+        "source": "+".join(sources_used) if sources_used else "offline-fallback",
+        "snippet_count": len(headlines),
+        "headlines": headlines[:6],
+        "live_standings": {"home": h_std, "away": a_std},
+        "injury_signal_count": injury_signals,
         "sanitized_intel": sanitized,
     }
+    _CACHE.set(cache_key, res, ttl=180.0)
+    return res
 
 
 @mcp.tool()
