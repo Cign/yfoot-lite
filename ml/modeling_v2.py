@@ -264,6 +264,13 @@ def train_and_export(db_path: Path = DB_PATH, out_dir: Path = OUT_DIR) -> dict[s
         },
     }
 
+    # Strict out-of-sample models (trained ONLY on matches before the test window)
+    oos_df = pd.concat([train_df, cal_df], ignore_index=True)
+    oos_X = _X(oos_df, ALL_FEATURES)
+    oos_y = oos_df["y_multi"].to_numpy()
+    oos_lgb = _make_lgbm().fit(oos_X, oos_y)
+    oos_lr = _make_logreg().fit(oos_X, oos_y)
+
     # Refit final production models on full dataset (preserving temporal temperatures)
     full_X = _X(df, ALL_FEATURES)
     full_y = df["y_multi"].to_numpy()
@@ -275,6 +282,9 @@ def train_and_export(db_path: Path = DB_PATH, out_dir: Path = OUT_DIR) -> dict[s
         "medians": medians,
         "lgbm": final_lgb,
         "logreg": final_lr,
+        "lgbm_oos": oos_lgb,
+        "logreg_oos": oos_lr,
+        "oos_cutoff_date": str(test_df["date_dt"].min().date()),
         "temperature_lgbm": t_graph,
         "temperature_ensemble": t_ens,
         "blend_weight_lgbm": 0.45,

@@ -181,13 +181,18 @@ def _recent_matches_before(
     return out
 
 
-def _score_models_on_features(features: dict[str, float]) -> dict[str, dict[str, Any]]:
+def _score_models_on_features(
+    features: dict[str, float], strict_oos: bool = False
+) -> dict[str, dict[str, Any]]:
     """Run all trained ML models + devigged market baseline on a single feature dict."""
     bundle = _load_bundle()
     X = pd.DataFrame([{c: features.get(c, bundle["medians"].get(c, 0.0)) for c in bundle["features"]}])
 
-    p_lgb = apply_temperature(bundle["lgbm"].predict_proba(X), bundle["temperature_lgbm"])[0]
-    p_lr = bundle["logreg"].predict_proba(X)[0]
+    lgb_model = bundle["lgbm_oos"] if (strict_oos and "lgbm_oos" in bundle) else bundle["lgbm"]
+    lr_model = bundle["logreg_oos"] if (strict_oos and "logreg_oos" in bundle) else bundle["logreg"]
+
+    p_lgb = apply_temperature(lgb_model.predict_proba(X), bundle["temperature_lgbm"])[0]
+    p_lr = lr_model.predict_proba(X)[0]
     w = float(bundle["blend_weight_lgbm"])
     p_ens = apply_temperature(
         (w * p_lgb + (1.0 - w) * p_lr).reshape(1, -1), bundle["temperature_ensemble"]
@@ -473,7 +478,7 @@ def yfoot_get_blind_fixtures(limit: int = 12, offset: int = 0) -> dict[str, Any]
                     "prematch_features": features,
                     "home_last_5_prematch": _recent_matches_before(con, h_name, dt_s, 5),
                     "away_last_5_prematch": _recent_matches_before(con, a_name, dt_s, 5),
-                    "ml_and_market_baselines": _score_models_on_features(features),
+                    "ml_and_market_baselines": _score_models_on_features(features, strict_oos=True),
                 }
             )
     finally:
